@@ -1,0 +1,13 @@
+{
+  "name": "youtube-leanback-proxy",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Prototype YouTube TV leanback proxy with CSP stripping and an injected ad/SponsorBlock shim",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

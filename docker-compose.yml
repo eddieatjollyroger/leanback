@@ -1,0 +1,24 @@
+services:
+  leanback-proxy:
+    container_name: leanback-proxy
+    image: leanback-proxy:latest
+    pull_policy: build          # <-- add this; it's built locally, never pulled
+    build:
+      context: /mnt/ssd1/leanback-proxy      # path to the source folder on the Pi
+    network_mode: host
+    environment:
+      - TZ=Atlantic/Azores
+      - PORT=${LEANBACK_PORT:-8500}          # host port, because network_mode: host
+      # - UPSTREAM_UA=Mozilla/5.0 ... Cobalt  # override the upstream user agent
+      # - SPOOF_UA=0                          # keep the TV's native UA in the page
+      # - REWRITE_SECURE_COOKIES=0            # drop __Secure- cookies instead of renaming
+      # - PUBLIC_ORIGIN=https://yt.example    # behind an existing HTTPS reverse proxy
+      # - TLS_KEY=/certs/privkey.pem          # optional: serve HTTPS directly
+      # - TLS_CERT=/certs/fullchain.pem
+    # volumes:
+    #   - /mnt/ssd1/leanback-proxy/certs:/certs:ro   # only for direct HTTPS
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'                       # proxy only; it never carries video bytes
+    restart: unless-stopped
