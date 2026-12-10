@@ -5,8 +5,8 @@
 #   ./deploy.sh eddie@192.168.1.69
 #   LEANBACK_PORT=8600 ./deploy.sh # listen on a different host port
 #
-# The proxy is stateless: there is no data/ directory to preserve. Video bytes
-# go straight from googlevideo to the TV, not through this container.
+# The proxy is stateless: there is no data/ directory to preserve. UMP media is
+# relayed through this container, so the Pi does carry the video bytes.
 set -eu
 
 TARGET="${1:-eddie@192.168.1.69}"

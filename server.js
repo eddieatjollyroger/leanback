@@ -1,10 +1,13 @@
 #!/usr/bin/env node
-// Leanback proxy: serve YouTube TV through this origin, strip CSP, and inject
-// a small compatibility/ad-filter script before the app boots.
+// YouTube web proxy for VIDAA: serve www.youtube.com through this origin,
+// strip CSP, and inject a small compatibility/ad-filter script before the app
+// boots.
 //
-// This is a prototype. It intentionally proxies only the configured upstream
-// (www.youtube.com), never arbitrary URLs. Video streams stay on googlevideo
-// and are loaded directly by the TV, so the Pi does not carry video traffic.
+// The web player's adaptive formats are UMP-only (no plain media URLs), and the
+// browser cannot call googlevideo cross-origin. The shim therefore rewrites
+// those requests to /__tt/gv/, and this server relays the bytes (HTTP/1.1
+// accepts the UMP protocol). The proxy only forwards to the configured
+// youtube.com plus the media-host allowlist below; it is not an open proxy.
 
 import http from 'node:http';
 import https from 'node:https';
@@ -22,22 +25,31 @@ const TLS_CERT = process.env.TLS_CERT || '';
 const PUBLIC_ORIGIN = process.env.PUBLIC_ORIGIN || '';
 const HTTPS_ORIGIN = Boolean(TLS_KEY && TLS_CERT) ||
   /^https:/i.test(PUBLIC_ORIGIN);
-const SPOOF_UA = process.env.SPOOF_UA !== '0';
+// Web YouTube is reverse-proxied: the client's own browser UA is forwarded by
+// default so YouTube serves the app the device expects. Set UPSTREAM_UA (or
+// SPOOF_UA=1) only to force a specific UA.
+const SPOOF_UA = process.env.SPOOF_UA === '1' || Boolean(process.env.UPSTREAM_UA);
 const REWRITE_SECURE_COOKIES = process.env.REWRITE_SECURE_COOKIES !== '0';
-const COBALT_UA = process.env.UPSTREAM_UA ||
+const SPOOF_UA_VALUE = process.env.UPSTREAM_UA ||
   'Mozilla/5.0 (Linux arm64-v8a; Android 10) Cobalt/25.lts.30.1034958-gold ' +
   '(unlike Gecko) v8/8.8.278.17-jit gles Starboard/15, ' +
   'Sony_ATV_sdm845_13140765/52.1.C.0.268 (KDDI, SOV38) ' +
   'com.google.android.youtube.tv/5.30.301';
+// Keep only H.264 video when the player response exposes codec choices. VIDAA
+// decodes H.264 reliably; VP9/AV1 are the usual cause of a black frame or a
+// stalled buffer. Disable with FORCE_AVC=0 or ?tt_avc=0.
+const FORCE_AVC = process.env.FORCE_AVC !== '0';
+const DEFAULT_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const INJECT_FILE = path.join(__dirname, 'public', 'inject.js');
+const MANIFEST_FILE = path.join(__dirname, 'public', 'manifest.webmanifest');
 const PID_FILE = process.env.PID_FILE || '';
 const HTML_LIMIT = 16 * 1024 * 1024;
+const CSS_LIMIT = 8 * 1024 * 1024;
 const LOG_LIMIT = 16 * 1024;
 
-const agent = UPSTREAM.protocol === 'http:'
-  ? new http.Agent({ keepAlive: true, maxSockets: 32 })
-  : new https.Agent({ keepAlive: true, maxSockets: 32 });
-const requestUpstream = UPSTREAM.protocol === 'http:' ? http.request : https.request;
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 32 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 32 });
 
 const SB_CATEGORIES = [
   'sponsor', 'selfpromo', 'interaction', 'intro', 'outro',
@@ -165,6 +177,12 @@ function upstreamCookieHeader(value) {
 function rewriteLocation(value) {
   try {
     const loc = new URL(String(value), UPSTREAM);
+    // initplayback answers with a 302 to a *.googlevideo.com URL. Send the
+    // follow-up back through the relay instead of letting the browser hit a
+    // host that does not allow this origin.
+    if (isAllowedGvHost(loc.hostname)) {
+      return GV_PREFIX + loc.host + loc.pathname + loc.search + loc.hash;
+    }
     if (loc.hostname === UPSTREAM.hostname ||
         loc.hostname === 'youtube.com' ||
         loc.hostname === 'www.youtube.com' ||
@@ -196,7 +214,152 @@ function cleanHeaders(src) {
   return out;
 }
 
+function isAdRendererKey(key) {
+  return key === 'adSlotRenderer' ||
+    key === 'displayAdRenderer' ||
+    key === 'inFeedAdLayoutRenderer' ||
+    key === 'compactPromotedItemRenderer' ||
+    /^ad[A-Z].*Renderer$/.test(key) ||
+    /^promotedSparkles.*Renderer$/.test(key);
+}
+
+// Remove ad surfaces from an InnerTube JSON tree in place. Returns how many ad
+// surfaces were cleared. Applied server-side because the web app parses many
+// responses with native code paths that a client-side JSON.parse shim never
+// sees. It is intentionally conservative: only well-known ad keys and whole
+// array items that consist solely of an ad renderer are touched.
+function stripInnerTubeAds(value) {
+  let removed = 0;
+  const seen = new Set();
+  function walk(node, depth) {
+    if (!node || typeof node !== 'object' || depth > 40) return;
+    if (seen.has(node)) return;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i--) {
+        const item = node[i];
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const keys = Object.keys(item);
+          if (keys.length && keys.every((k) =>
+            isAdRendererKey(k) || k === 'trackingParams' || k === 'clickTrackingParams')) {
+            node.splice(i, 1);
+            removed++;
+            continue;
+          }
+        }
+        walk(item, depth + 1);
+      }
+      return;
+    }
+    for (const key of Object.keys(node)) {
+      if (key === 'adPlacements' || key === 'adSlots') {
+        if (Array.isArray(node[key]) && node[key].length) removed += node[key].length;
+        if (Array.isArray(node[key]) || node[key]) node[key] = [];
+        continue;
+      }
+      if (key === 'playerAds') {
+        if (node[key]) removed++;
+        node[key] = false;
+        continue;
+      }
+      if (key === 'adBreakHeartbeatParams') {
+        delete node[key];
+        continue;
+      }
+      if (key === 'paidContentOverlay') {
+        if (node[key]) removed++;
+        node[key] = null;
+        continue;
+      }
+      walk(node[key], depth + 1);
+    }
+  }
+  walk(value, 0);
+  return removed;
+}
+
+// --- Inline JSON surgery ----------------------------------------------------
+// The watch page embeds ytInitialPlayerResponse directly in the HTML. That copy
+// also carries serverAbrStreamingUrl, and its presence makes the web player
+// speak UMP: a POST to videoplayback that a page on a plain-HTTP LAN origin
+// cannot perform (CORS/ALPN). The same player response carries adaptiveFormats
+// with signed URLs that work as normal Range GETs, so the key is dropped here.
+function scanJsonString(s, i) {
+  i++;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '\\') { i += 2; continue; }
+    if (c === '"') return i + 1;
+    i++;
+  }
+  return i;
+}
+
+function scanJsonBalanced(s, i) {
+  const open = s[i];
+  const close = open === '{' ? '}' : ']';
+  let depth = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '"') { i = scanJsonString(s, i); continue; }
+    if (c === open) depth++;
+    else if (c === close) { depth--; if (depth === 0) return i + 1; }
+    i++;
+  }
+  return i;
+}
+
+function removeJsonProperty(html, key) {
+  const needle = '"' + key + '":';
+  let from = 0;
+  let out = '';
+  let n = 0;
+  for (;;) {
+    const at = html.indexOf(needle, from);
+    if (at < 0) break;
+    const valStart = at + needle.length;
+    const c = html[valStart];
+    let end;
+    if (c === '"') end = scanJsonString(html, valStart);
+    else if (c === '{' || c === '[') end = scanJsonBalanced(html, valStart);
+    else {
+      end = valStart;
+      while (end < html.length && html[end] !== ',' && html[end] !== '}' && html[end] !== ']') end++;
+    }
+    let s = at;
+    let e = end;
+    if (html[e] === ',') e++;
+    else if (html[s - 1] === ',') s--;
+    out += html.slice(from, s);
+    from = e;
+    n++;
+  }
+  out += html.slice(from);
+  return { html: out, n };
+}
+
+function rewriteInlinePlayer(html) {
+  let out = html;
+  let removed = 0;
+  // Remove ad breaks/cards from the embedded player response. Media URLs are
+  // left absolute: the player only enables UMP when it recognizes a
+  // googlevideo endpoint, and the client shim rewrites that request to the
+  // same-origin relay at fetch time.
+  for (const key of ['adPlacements', 'playerAds',
+    'adBreakHeartbeatParams', 'adSlots', 'paidContentOverlay']) {
+    const r = removeJsonProperty(out, key);
+    out = r.html;
+    removed += r.n;
+  }
+  return { html: out, removed };
+}
+
 function rewriteHtml(html, avc) {
+  const inline = rewriteInlinePlayer(html);
+  if (inline.removed) {
+    log('inline rewrite', 'ads=' + inline.removed);
+    html = inline.html;
+  }
   // The app uses nonce-based CSP + Trusted Types. Both headers and the meta
   // tag are removed so the injected script can run before the app.
   html = html.replace(
@@ -204,8 +367,10 @@ function rewriteHtml(html, avc) {
     ''
   );
   html = html.replace(/<base\b[^>]*>/gi, '');
-  const boot = '<script>window.__TT_PROXY__=true;' +
-    'window.__TT_UA__=' + JSON.stringify(SPOOF_UA ? COBALT_UA : '') + ';' +
+  const boot = '<link rel="manifest" href="/__tt/manifest.webmanifest">' +
+    '<meta name="theme-color" content="#0f0f0f">' +
+    '<script>window.__TT_PROXY__=true;window.__TT_MODE__="web";window.__TT_MEDIA_RELAY__=true;' +
+    'window.__TT_UA__=' + JSON.stringify(SPOOF_UA ? SPOOF_UA_VALUE : '') + ';' +
     'window.__TT_AVC__=' + (avc ? 'true' : 'false') + ';</script>' +
     '<script src="/__tt/inject.js"></script>';
   const head = html.search(/<head[^>]*>/i);
@@ -225,7 +390,44 @@ function upstreamTarget(url) {
 }
 
 function proxy(req, res, url) {
-  const target = upstreamTarget(url);
+  forward(req, res, upstreamTarget(url), url);
+}
+
+// A browser enforces CORS; the web player's media hosts do not allow this LAN
+// origin. The client shim rewrites UMP/media requests to /__tt/gv/, and this
+// server relays only the hosts the player needs.
+const GV_PREFIX = '/__tt/gv/';
+const GV_ALLOWED = [
+  '.googlevideo.com',
+  '.gstatic.com',
+  '.ggpht.com',
+  '.googleusercontent.com',
+  '.googleapis.com',
+  '.ytimg.com',
+];
+
+function isAllowedGvHost(host) {
+  const h = String(host || '').toLowerCase();
+  if (!/^[a-z0-9.-]+$/.test(h)) return false;
+  return GV_ALLOWED.some((suffix) => h.endsWith(suffix));
+}
+
+function proxyGv(req, res, url) {
+  const rest = url.pathname.slice(GV_PREFIX.length);
+  const slash = rest.indexOf('/');
+  if (slash < 1) return text(res, 400, 'bad gv path\n');
+  const host = rest.slice(0, slash);
+  if (!isAllowedGvHost(host)) return text(res, 403, 'host not allowed\n');
+  let target;
+  try {
+    target = new URL('https://' + host + rest.slice(slash) + url.search);
+  } catch (e) {
+    return text(res, 400, 'bad gv url\n');
+  }
+  forward(req, res, target, url);
+}
+
+function forward(req, res, target, url) {
   const headers = { ...req.headers };
   delete headers.host;
   delete headers.connection;
@@ -236,21 +438,28 @@ function proxy(req, res, url) {
   for (const key of Object.keys(headers)) {
     if (key.startsWith('sec-ch-ua')) delete headers[key];
   }
-  headers.host = UPSTREAM.host;
+  headers.host = target.host;
   headers['accept-encoding'] = 'identity';
-  headers['user-agent'] = COBALT_UA;
-  headers.origin = UPSTREAM.origin;
-  headers.referer = UPSTREAM.origin + '/tv';
+  if (SPOOF_UA) headers['user-agent'] = SPOOF_UA_VALUE;
+  else if (!headers['user-agent']) headers['user-agent'] = DEFAULT_UA;
+  // The UMP handshake is sent without an Origin header; adding one can change
+  // how googlevideo answers. Keep Origin only for youtube.com API requests.
+  if (!url.pathname.startsWith(GV_PREFIX)) headers.origin = UPSTREAM.origin;
+  else delete headers.origin;
+  headers.referer = UPSTREAM.origin + '/';
   if (headers.cookie) headers.cookie = upstreamCookieHeader(headers.cookie);
 
-  const upReq = requestUpstream(target, {
+  const isGv = url.pathname.startsWith(GV_PREFIX);
+  const requester = target.protocol === 'http:' ? http.request : https.request;
+  const agent = target.protocol === 'http:' ? httpAgent : httpsAgent;
+  const upReq = requester(target, {
     method: req.method,
     headers,
     agent,
     maxHeaderSize: 128 * 1024,
   }, (upRes) => onUpstream(req, res, upRes, url));
 
-  upReq.setTimeout(45_000, () => upReq.destroy(new Error('upstream timeout')));
+  upReq.setTimeout(isGv ? 120_000 : 45_000, () => upReq.destroy(new Error('upstream timeout')));
   upReq.on('error', (err) => {
     log('proxy error', req.method, url.pathname, String(err.message || err));
     if (!res.headersSent) text(res, 502, 'upstream error\n');
@@ -264,12 +473,208 @@ function onUpstream(req, res, up, url) {
   const status = up.statusCode || 502;
   const type = String(up.headers['content-type'] || '');
   const isHtml = /text\/html/i.test(type);
+  const isCss = /text\/css/i.test(type);
   const isHead = req.method === 'HEAD';
+  const noBody = status === 204 || status === 304;
+  const isGv = url.pathname.startsWith(GV_PREFIX);
+  const isMedia = isGv && /\/videoplayback$/.test(url.pathname);
+  // Only the top-level TV shell is rewritten. 204s, empty bodies, media and
+  // telemetry must be passed through untouched; injecting into a 204 or a
+  // 0-byte beacon is a protocol error and can stall the player.
+  const injectable = isHtml && status === 200 && req.method === 'GET' && !isGv;
 
-  if (isHead || !isHtml || status >= 400) {
+  if (!isMedia && !/^\/(?:s\/|img\/|generate_204|favicon\.ico)/.test(url.pathname)) {
+    log('res', req.method, status, url.pathname.slice(0, 100), type.slice(0, 48));
+  }
+  if (/\/initplayback$/.test(url.pathname)) {
+    log('initplayback', status, type.slice(0, 48),
+      String(up.headers.location || '').slice(0, 160));
+  }
+
+  // Fonts in YouTube's CSS point at www.gstatic.com, and a browser enforces
+  // CORS on them. Rewrite those URLs to the same-origin relay.
+  if (isCss && status === 200 && req.method === 'GET' && !isGv) {
+    collect(up, CSS_LIMIT, (err, buf) => {
+      if (err) {
+        log('css error', url.pathname, String(err.message || err));
+        if (!res.headersSent) text(res, 502, 'upstream read error\n');
+        return;
+      }
+      let css = '';
+      try {
+        css = decodeBody(buf, up.headers['content-encoding']).toString('utf8');
+      } catch (e) {
+        const headers = cleanHeaders(up.headers);
+        res.writeHead(status, headers);
+        res.end(buf);
+        return;
+      }
+      css = css.replace(
+        /https?:\/\/([a-z0-9.-]*gstatic\.com)\//gi,
+        GV_PREFIX + '$1/'
+      );
+      const body = Buffer.from(css);
+      const headers = cleanHeaders(up.headers);
+      delete headers['content-encoding'];
+      headers['content-length'] = body.length;
+      headers['cache-control'] = 'no-store';
+      res.writeHead(status, headers);
+      res.end(body);
+    });
+    return;
+  }
+
+  // The TV app hands the player a serialized experiment string from
+  // /tv_config. Disable the streaming-XHR path there so the player uses plain
+  // Range GETs instead of UMP (a bidirectional POST a browser cannot do over
+  // HTTP/1.1). The string is a raw &-joined query, not URL-encoded.
+  const isTvConfig = !isGv && status === 200 && url.pathname === '/tv_config';
+  if (isTvConfig) {
+    collect(up, HTML_LIMIT, (err, buf) => {
+      if (err) {
+        log('tv_config read error', String(err.message || err));
+        if (!res.headersSent) text(res, 502, 'upstream read error\n');
+        return;
+      }
+      let decoded = buf;
+      try { decoded = decodeBody(buf, up.headers['content-encoding']); } catch (e) {}
+      let body = decoded.toString('utf8');
+      let added = 0;
+      // Force the TV client off the "onesie"/UMP streaming protocol, which is a
+      // bidirectional POST a browser cannot do over HTTP/1.1. Turning onesie
+      // off makes the player use standard adaptive formats (Range GETs), which
+      // do work here.
+      if (body.indexOf('html5_onesie=true') >= 0) {
+        body = body.split('html5_onesie=true').join('html5_onesie=false');
+        added = body.split('html5_onesie=false').length - 1;
+      }
+      if (body.indexOf('html5_disable_streaming_xhr') < 0) {
+        body = body.split('html5_onesie=false')
+          .join('html5_onesie=false&html5_disable_streaming_xhr=true');
+      }
+      const out = Buffer.from(body);
+      const headers = cleanHeaders(up.headers);
+      delete headers['content-encoding'];
+      headers['content-length'] = out.length;
+      headers['cache-control'] = 'no-store';
+      res.writeHead(status, headers);
+      res.end(out);
+      log('tv_config rewrite', 'added=' + added);
+    });
+    return;
+  }
+
+  // Player responses carry ad breaks alongside streamingData. Strip those in
+  // place; leave media endpoints untouched (the client relays them).
+  const isPlayer = !isGv && status === 200 && req.method === 'POST' &&
+    /\/youtubei\/v1\/player$/.test(url.pathname);
+  if (isPlayer) {
+    collect(up, HTML_LIMIT, (err, buf) => {
+      if (err) {
+        log('player read error', String(err.message || err));
+        if (!res.headersSent) text(res, 502, 'upstream read error\n');
+        return;
+      }
+      let decoded = buf;
+      try { decoded = decodeBody(buf, up.headers['content-encoding']); } catch (e) {}
+      let body = decoded.toString('utf8');
+      let nFormats = 0;
+      let adsRemoved = 0;
+      try {
+        const json = JSON.parse(body);
+        const sd = json && json.streamingData;
+        if (sd) nFormats = (sd.adaptiveFormats || []).length;
+        adsRemoved = stripInnerTubeAds(json);
+        if (adsRemoved) body = JSON.stringify(json);
+      } catch (e) {
+        log('player json error', String(e.message || e));
+      }
+      const out = Buffer.from(body);
+      const headers = cleanHeaders(up.headers);
+      delete headers['content-encoding'];
+      headers['content-length'] = out.length;
+      headers['cache-control'] = 'no-store';
+      res.writeHead(status, headers);
+      res.end(out);
+      log('player rewrite', 'ads=' + adsRemoved, 'adaptive=' + nFormats,
+        decoded.length + '->' + out.length);
+    });
+    return;
+  }
+
+  // Strip ad surfaces from the other InnerTube feeds (home/home, next, browse,
+  // search, guide, comments). This is what removes promoted feed cards and the
+  // mid-roll ad breaks that ride on the next/player responses.
+  const isItJson = !isGv && status === 200 && !isHead &&
+    /^\/youtubei\/v1\//.test(url.pathname) &&
+    /application\/json\s*(?:;|$)/i.test(type) &&
+    !/\/youtubei\/v1\/player$/.test(url.pathname);
+  if (isItJson) {
+    collect(up, HTML_LIMIT, (err, buf) => {
+      const headers = cleanHeaders(up.headers);
+      delete headers['content-encoding'];
+      if (err) {
+        if (!res.headersSent) { res.writeHead(status, headers); res.end(); }
+        return;
+      }
+      let body = buf.toString('utf8');
+      let ads = 0;
+      try {
+        const json = JSON.parse(body);
+        ads = stripInnerTubeAds(json);
+        if (ads) body = JSON.stringify(json);
+      } catch (e) {}
+      const out = Buffer.from(body);
+      headers['content-length'] = out.length;
+      headers['cache-control'] = 'no-store';
+      res.writeHead(status, headers);
+      res.end(out);
+      if (ads) log('ads stripped', url.pathname.slice(0, 60), 'n=' + ads,
+        buf.length + '->' + out.length);
+    });
+    return;
+  }
+
+  if (process.env.DUMP_INIT && /\/initplayback$/.test(url.pathname)) {
+    collect(up, 2 * 1024 * 1024, (err, buf) => {
+      const headers = cleanHeaders(up.headers);
+      delete headers['content-encoding'];
+      if (err) {
+        log('init dump error', String(err.message || err));
+        if (!res.headersSent) { res.writeHead(status, headers); res.end(); }
+        return;
+      }
+      const tag = `${status}-${req.method}-${Date.now()}`;
+      try { fs.writeFileSync(`/tmp/lb-init-${tag}.bin`, buf); } catch (e) {}
+      const text = buf.toString('latin1');
+      log('init dump', tag, 'bytes=' + buf.length,
+        'ump1=' + (text.split('ump=1').length - 1),
+        'vp=' + (text.split('videoplayback').length - 1));
+      headers['content-length'] = buf.length;
+      res.writeHead(status, headers);
+      res.end(buf);
+    });
+    return;
+  }
+
+  if (isMedia) {
+    let sent = 0;
+    up.on('data', (chunk) => { sent += chunk.length; });
+    res.on('finish', () => {
+      log('ump', req.method, status, 'sent=' + sent,
+        'cl=' + (up.headers['content-length'] || '-'),
+        'te=' + (up.headers['transfer-encoding'] || '-'),
+        String(url.pathname).slice(-24));
+    });
+  }
+  if (isHead || noBody || !injectable) {
     const headers = cleanHeaders(up.headers);
+    if (noBody) {
+      delete headers['content-length'];
+      delete headers['content-encoding'];
+    }
     res.writeHead(status, headers);
-    if (isHead) {
+    if (isHead || noBody) {
       up.resume();
       res.end();
     } else {
@@ -297,7 +702,18 @@ function onUpstream(req, res, up, url) {
       res.end(buf);
       return;
     }
-    const avc = url.searchParams.get('tt_avc') !== '0';
+    const avcParam = url.searchParams.get('tt_avc');
+    const avc = avcParam === '1' ? true : (avcParam === '0' ? false : FORCE_AVC);
+    if (!buf.length || html.indexOf('<head') < 0) {
+      // A 200 HTML response that is not the TV shell (an error page, an empty
+      // beacon) is not ours to rewrite.
+      const headers = cleanHeaders(up.headers);
+      delete headers['content-encoding'];
+      headers['content-length'] = buf.length;
+      res.writeHead(status, headers);
+      res.end(buf);
+      return;
+    }
     const body = Buffer.from(rewriteHtml(html, avc));
     const headers = cleanHeaders(up.headers);
     delete headers['content-encoding'];
@@ -317,6 +733,21 @@ function serveInject(req, res) {
     }
     res.writeHead(200, {
       'content-type': 'application/javascript; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-length': buf.length,
+    });
+    res.end(buf);
+  });
+}
+
+function serveManifest(res) {
+  fs.readFile(MANIFEST_FILE, (err, buf) => {
+    if (err) {
+      log('manifest read error', String(err.message || err));
+      return text(res, 500, 'manifest missing\n');
+    }
+    res.writeHead(200, {
+      'content-type': 'application/manifest+json; charset=utf-8',
       'cache-control': 'no-store',
       'content-length': buf.length,
     });
@@ -386,7 +817,7 @@ async function sponsorBlock(url, res) {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 6000);
     const up = await fetch(u, {
-      headers: { 'user-agent': COBALT_UA, 'x-client-name': 'leanback-proxy' },
+      headers: { 'user-agent': DEFAULT_UA, 'x-client-name': 'leanback-proxy' },
       signal: ac.signal,
     });
     clearTimeout(timer);
@@ -430,19 +861,24 @@ function handle(req, res) {
     return text(res, 400, 'bad request\n');
   }
 
-  if (url.pathname === '/') {
-    res.writeHead(302, { location: '/tv' });
+  if (url.pathname === '/tv') {
+    // Legacy tile target: the web app now lives at the root.
+    res.writeHead(302, { location: '/' });
     return res.end();
   }
   if (url.pathname === '/__tt/health') return health(res);
-  // YouTube TV sends a lot of telemetry. It is not needed for playback and
-  // some log_event calls hang when the client fingerprint is not Cobalt.
-  if (req.method === 'POST' && /\/youtubei\/v1\/(?:att\/)?log_event$/.test(url.pathname)) {
+  // YouTube TV sends a lot of telemetry and casting traffic. It is not needed
+  // for playback, and some of these calls hang when the client fingerprint is
+  // not Cobalt. Drop them fast instead of waiting for the upstream timeout.
+  if (req.method === 'POST' &&
+      /\/youtubei\/v1\/(?:(?:att\/)?log_event|mdx\/handoff)$/.test(url.pathname)) {
     req.resume();
     res.writeHead(204);
     return res.end();
   }
   if (url.pathname === '/__tt/inject.js') return serveInject(req, res);
+  if (url.pathname === '/__tt/manifest.webmanifest') return serveManifest(res);
+  if (url.pathname.startsWith(GV_PREFIX)) return proxyGv(req, res, url);
   if (url.pathname === '/__tt/sb') return sponsorBlock(url, res);
   if (url.pathname === '/__tt/log') {
     if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });

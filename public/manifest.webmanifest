@@ -1,0 +1,11 @@
+{
+  "name": "YouTube TV",
+  "short_name": "YouTube",
+  "start_url": "/tv",
+  "scope": "/",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#0f0f0f",
+  "theme_color": "#0f0f0f",
+  "icons": []
+}

@@ -20,5 +20,5 @@ services:
     deploy:
       resources:
         limits:
-          cpus: '0.5'                       # proxy only; it never carries video bytes
+          cpus: '1.0'                       # relays UMP media; keep some headroom
     restart: unless-stopped

@@ -1,46 +1,54 @@
-# YouTube TV leanback proxy (prototype)
+# YouTube web proxy for VIDAA (self-hosted)
 
-This is the TizenTube architecture without Tizen: the Pi serves
-`www.youtube.com/tv` through its own origin, strips the page's CSP, and injects
-a small shim before the app boots. The shim removes ad slots from InnerTube
-JSON, optionally forces H.264, adds SponsorBlock skips, and sends diagnostics
-back to the proxy log.
+This serves the normal `www.youtube.com` web player through a small Node
+process on the Pi. The TV opens one URL, the proxy strips CSP, removes ad slots
+from InnerTube responses, injects a compatibility shim, and relays UMP media so
+the browser can play it from a LAN origin.
 
 It does **not** use TizenTube code. TizenTube is GPL-3.0 and depends on Tizen
-APIs (`tizen`, `h5vcc`, SDB/CDP); this is a clean, dependency-free
-reimplementation of the useful web-page behavior.
+APIs; this is a dependency-free reimplementation of the useful behavior.
 
-## What is proven
+## Why the web player
 
-- `https://www.youtube.com/tv` returns the real TV app (**213 KB**) when the
-  request uses a Cobalt user agent, not the "go to the app store" page.
-- The TV app uses relative `/youtubei/v1/...` and `/s/...` URLs, so a reverse
-  proxy on the LAN can serve it.
-- The page has a nonce-based CSP with `require-trusted-types-for 'script'`.
-  The proxy removes both the header and the meta tag; the app's own
-  `trustedTypes.createPolicy` calls still work without enforcement.
+The `/tv` (Leanback/Cobalt) app was tried first and abandoned: its player uses
+UMP/onesie, a bidirectional streaming POST that the TV-side client speaks but a
+plain page cannot. It also gates playback on Cobalt checks and sign-in.
 
-## What is still unproven
+The standard web player works, with one constraint: its adaptive formats have
+**no plain media URL** and **no cipher** — playback goes through
+`serverAbrStreamingUrl` (UMP, a POST to `googlevideo`). The browser cannot make
+that call cross-origin, so:
 
-- **Sign-in.** Plain HTTP cannot store `__Secure-`/`__Host-` cookies directly,
-  so the proxy renames them to `TT_Secure-*` / `TT_Host-*` on the way down and
-  restores the real names on the way up. That is a LAN-only workaround. If the
-  sign-in flow bounces to `accounts.google.com`, the TV leaves the proxy and it
-  will fail; HTTPS is the reliable path (see below).
-- **DRM.** EME/Widevine needs a secure context. Free videos may play over HTTP;
-  rented/DRM titles likely will not.
-- **Codec forcing.** The shim filters `streamingData.adaptiveFormats` down to
-  AVC. The Cobalt TV app also has a UMP/SABR path (`/initplayback`) where the
-  format is negotiated internally, so the filter may not apply there. Treat
-  `tt_avc` as best-effort and rely on the `tv playing` height / `tv videoerror`
-  logs to see what actually played.
-- **Ads.** Clearing `adPlacements`, `playerAds`, and `adSlots` is best-effort.
-  Server-stitched/UMP ads cannot be removed by any page-level shim.
-- **Consent.** If YouTube redirects to `consent.youtube.com`, the TV leaves the
-  proxy. Accept consent once in a normal browser on the same network, or add a
-  `SOCS` cookie, before testing.
-- **CORS / absolute URLs.** The shim rewrites absolute `youtube.com` fetch/XHR
-  calls back to the proxy. Static assets and `googlevideo` media stay direct.
+- the server keeps `serverAbrStreamingUrl` **absolute** (the player only enables
+  UMP when it recognizes a googlevideo endpoint),
+- the client shim rewrites the actual request to `/__tt/gv/...`,
+- the server forwards it to `googlevideo` over HTTP/1.1 and streams the reply.
+
+The tradeoff the user accepted: desktop-style web UI instead of the 10-foot
+Leanback grid, in exchange for reliable playback.
+
+## What works (verified locally)
+
+- `/watch?v=…` loads the real web player with `playabilityStatus=OK` and 34
+  adaptive formats.
+- The shim relays `videoplayback` UMP POSTs: `200 application/vnd.yt-ump`,
+  ~1 MB streamed, `video.readyState=4`, buffer grows to ~20 s.
+- `gstatic` lottie/icons and `generateIT` calls go through the same relay (no
+  CORS/XHR errors in a clean run).
+- Inline `ytInitialPlayerResponse` and `/youtubei/v1/player` ad arrays are
+  removed server-side; DOM ads are hidden client-side.
+
+## URLs
+
+```text
+http://192.168.1.69:8500/              # web YouTube (proxied)
+http://192.168.1.69:8500/tv            # 302 -> / (keeps the existing tile)
+http://192.168.1.69:8500/__tt/health   # health check
+```
+
+The existing VIDAA Home tile may keep pointing at `/tv`. No TV-side reinstall is
+needed when this server changes: the page and shim are fetched from the Pi on
+every launch (`cache-control: no-store`).
 
 ## Run locally first (Mac)
 
@@ -61,14 +69,14 @@ curl -sS http://127.0.0.1:8500/tv | head -c 300
 The HTML should contain `/__tt/inject.js`, and the response should not contain
 `content-security-policy`.
 
-## Docker (recommended)
+## Docker
 
 The image is built locally (`leanback-proxy:latest`); the only pull is the
-`node:22-bookworm-slim` base. The server has no npm dependencies. The compose
-file uses `network_mode: host` and an absolute build context, so it matches the
-other Pi services.
+`node:22-bookworm-slim` base. There are no npm dependencies. Compose uses
+`network_mode: host` and an absolute build context, so it matches the other Pi
+services.
 
-To build/run it on a machine that is not the Pi (e.g. a Mac with Docker):
+To build/run it on a machine that is not the Pi:
 
 ```sh
 docker build -t leanback-proxy .
@@ -103,31 +111,6 @@ LEANBACK_PORT=8600 ./deploy.sh eddie@192.168.1.69
 With `network_mode: host`, `LEANBACK_PORT` is the port the process binds on the
 Pi (there is no `ports:` mapping).
 
-Then open on the TV:
-
-```text
-http://192.168.1.69:8500/tv
-```
-
-To compare codec behavior, open `?tt_avc=0`:
-
-```text
-http://192.168.1.69:8500/tv?tt_avc=0
-```
-
-Default is `tt_avc=1` (force H.264 / no VP9/AV1), which is the safer choice on
-VIDAA. The query is stripped before the request goes to YouTube.
-
-## Updating
-
-This is the part that behaves like TizenTube's auto-updating script: the TV
-loads `/__tt/inject.js` from the Pi on every launch with `cache-control:
-no-store`. Edit `public/inject.js` on the Pi (or redeploy), and the next launch
-uses it. No TV-side install or tile change is needed.
-
-The container is rebuilt by `./deploy.sh` (`docker compose up -d --build`). If
-you only change the shim, a redeploy is still the simplest path.
-
 ## Diagnostics
 
 The shim posts small events to `/__tt/log`. The server prints them as `tv ...`
@@ -141,12 +124,16 @@ docker compose logs -f leanback-proxy
 
 Events to look for:
 
-- `tv boot` — shim loaded
-- `tv video` / `tv metadata` / `tv playing` — player found and started
+- `tv boot` — shim loaded; includes `mode`, `relay`, `secure`, `eme`, codec
+  support
+- `tv video` / `tv playing` — player found and started
 - `tv waiting` / `tv stalled` — buffering; includes current height
 - `tv videoerror` — media element error
-- `tv sponsor-segments` / `tv sponsor-skip` — SponsorBlock worked
+- `tv relay` / `relay` — a media URL was rewritten to `/__tt/gv/`
+- `ump POST` — relayed UMP response and byte count (server log)
 - `tv ads` — an ad array was cleared
+- `tv sponsor-segments` / `tv sponsor-skip` — SponsorBlock worked
+- `tv rejection` / `xhrerror` / `fetcherr` — something the shim could not route
 
 Health:
 
@@ -156,7 +143,8 @@ http://192.168.1.69:8500/__tt/health
 
 ## HTTPS (needed for sign-in and DRM)
 
-Two ways:
+HTTP on the LAN is not a secure context, so Widevine/DRM and Google sign-in
+(`__Secure-` cookies) are unreliable. Two options:
 
 1. Put this server behind an existing HTTPS reverse proxy and set:
 
@@ -196,43 +184,51 @@ self-signed certificate will not work.
 | `PORT` | `8500` | Listen port |
 | `BIND` | `0.0.0.0` | Listen address |
 | `UPSTREAM` | `https://www.youtube.com` | Fixed upstream; do not point at other hosts |
-| `UPSTREAM_UA` | Cobalt TV UA | User agent sent upstream |
-| `SPOOF_UA` | `1` | Also override `navigator.userAgent` in the page |
+| `UPSTREAM_UA` | empty | Force an upstream user agent (implies `SPOOF_UA`) |
+| `SPOOF_UA` | `0` | `1` also overrides `navigator.userAgent` in the page |
+| `FORCE_AVC` | `1` | Filter formats to H.264 where the response exposes choices |
 | `PUBLIC_ORIGIN` | empty | Public HTTPS origin, for cookie security |
 | `REWRITE_SECURE_COOKIES` | `1` | Rename `__Secure-`/`__Host-` cookies over HTTP |
 | `TLS_KEY` / `TLS_CERT` | empty | Serve HTTPS directly |
 
 ## Security / scope
 
-- LAN-only prototype. There is no authentication. Do not expose port `8500`
-  to the internet.
-- The proxy only forwards to the configured `www.youtube.com`; it is not an
-  open proxy.
+- LAN-only. There is no authentication. Do not expose port `8500` to the
+  internet.
+- The proxy only forwards to the configured `youtube.com` plus the media-host
+  allowlist (`googlevideo`, `gstatic`, `ggpht`, `googleusercontent`,
+  `googleapis`, `ytimg`); it is not an open proxy.
 - Cookies pass through the proxy. The TV's cookies for this origin are sent
   upstream; do not run this on a shared/untrusted host.
-- Video bytes go directly from `googlevideo` to the TV, not through the Pi.
+- UMP media is relayed through the Pi, so the Pi carries the video bytes. On a
+  LAN this is fine; the CPU limit leaves headroom for a 1080p stream.
 - Service workers are disabled so a stale shell cannot bypass the shim.
 
-## Signing in on the TV
+## Known limits
 
-The TV app starts signed out with a **Get started** button. Choose it and use
-the on-screen QR code / `yt.be/activate` code on a phone or laptop. That flow
-completes through a device-code poll, not by the TV following a Google page, so
-it has a chance to work over HTTP.
-
-After it returns, confirm the header no longer says *Get started*, then open a
-video. If sign-in loops, or the TV jumps to an `accounts.google.com` URL, stop
-and move to HTTPS; the HTTP cookie rename is only a partial workaround.
+- **Ads.** Clearing `adPlacements`, `playerAds`, `adSlots`, and inline player
+  ads is best-effort. Ads stitched into the UMP stream cannot be removed by any
+  page-level shim.
+- **Sign-in.** Over HTTP the cookie rename is only a partial workaround. If the
+  flow jumps to `accounts.google.com`, the TV leaves the proxy; use HTTPS.
+- **DRM.** Free videos may play over HTTP; rented/DRM titles need a secure
+  context and Widevine.
+- **Codecs.** The web player negotiates formats inside UMP. The AVC filter only
+  affects responses that expose codec choices, so treat `tt_avc` as best-effort
+  and watch the reported height in `tv playing`.
+- **First load.** The watch page is large (~1.5 MB) and rebuilt on every load;
+  the TV may take a few seconds before the player appears.
 
 ## Next tests (on the TV)
 
-1. Open `http://192.168.1.69:8500/tv`. It should render the YouTube TV interface
-   (title *YouTube on TV*), not a phone / App Store page.
-2. Sign in with the device code (see above).
-3. Play a normal video. In the Pi log, look for `tv playing` and the reported
-   height. Video bytes should come straight from `googlevideo`, not the Pi.
-4. If it stutters, compare the default H.264 mode with `?tt_avc=0`.
-5. If ads remain, note whether they are UI ad slots (`adPlacements`, which the
-   shim clears) or burned into the stream (cannot be cleared).
-6. If SponsorBlock fires, look for `tv sponsor-skip`. Disable the feature if it
-   ever stalls playback.
+1. Open `http://192.168.1.69:8500/tv`. It should redirect to the web YouTube
+   home and render, not show an App Store / unsupported-browser page.
+2. Open a normal video. In the Pi log, look for `tv relay`, `ump POST 200`, and
+   `tv playing`. Video bytes now come through the Pi, so `ump POST` byte counts
+   should grow.
+3. If it stalls, report the `tv waiting` height and any `tv videoerror`,
+   `xhrerror`, or `fetcherr` lines.
+4. If ads remain, note whether they are UI slots (removed) or burned into the
+   stream (not removable here).
+5. If SponsorBlock fires, look for `tv sponsor-skip`. Disable it if it ever
+   stalls playback.

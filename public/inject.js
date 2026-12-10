@@ -1,7 +1,7 @@
-/* Leanback proxy client shim.
+/* YouTube web proxy client shim.
  *
- * Runs before the YouTube TV app shell. It does four things:
- *   1. makes the TV look like the Cobalt client the server fetched,
+ * Runs before the page's own scripts. It does four things:
+ *   1. keeps the page aligned with the proxied origin (relay + UA flags),
  *   2. strips ad slots from InnerTube JSON,
  *   3. optionally forces H.264 (the safe codec on VIDAA),
  *   4. adds SponsorBlock skips and sends small diagnostics to /__tt/log.
@@ -16,6 +16,12 @@
   TT.version = '0.1.0';
   TT.avc = window.__TT_AVC__ !== false;
   TT.ua = window.__TT_UA__ || '';
+  TT.mode = window.__TT_MODE__ || 'web';
+  // Relay googlevideo/media through this origin. The browser refuses the
+  // cross-origin UMP POST/GET responses, so the shim rewrites those absolute
+  // URLs to /__tt/gv/ at request time (the player still sees the real URL and
+  // therefore enables UMP). Disable with __TT_MEDIA_RELAY__=false.
+  TT.mediaRelay = window.__TT_MEDIA_RELAY__ !== false;
   TT.videoId = '';
 
   var SB_CATEGORIES = ['sponsor', 'selfpromo', 'interaction', 'intro', 'outro',
@@ -64,6 +70,191 @@
       }).catch(function () {});
     } catch (e) {}
   }
+
+  // --- same-origin relay for media hosts ---------------------------------
+  // The browser cannot read googlevideo/gstatic responses because those hosts
+  // send no Access-Control-Allow-Origin for a LAN origin. Route the app's own
+  // XHR/fetch calls through the proxy so they become same-origin. The Pi only
+  // relays bytes; it does not decode media.
+  var RELAY = '/__tt/gv/';
+  var RELAY_HOSTS = ['googlevideo.com', 'gstatic.com', 'ggpht.com',
+    'googleusercontent.com', 'googleapis.com', 'ytimg.com'];
+
+  function relayUrl(url) {
+    if (!TT.mediaRelay) return url;
+    try {
+      if (typeof url !== 'string' || !url) return url;
+      var u = new URL(url, location.href);
+      if (u.origin === location.origin) return url;
+      var h = u.hostname.toLowerCase();
+      // The app assumes its origin is https://www.youtube.com. Any absolute
+      // URL aimed back at this host:port should stay on this origin (and on
+      // the page's scheme) instead of failing a TLS handshake.
+      if (h === location.hostname && u.port === location.port) {
+        return u.pathname + u.search + u.hash;
+      }
+      for (var i = 0; i < RELAY_HOSTS.length; i++) {
+        var suffix = RELAY_HOSTS[i];
+        if (h === suffix ||
+            (h.length > suffix.length &&
+             h.slice(-(suffix.length + 1)) === '.' + suffix)) {
+          return RELAY + h + u.pathname + u.search + u.hash;
+        }
+      }
+      if (h === 'youtube.com' || h === 'www.youtube.com' ||
+          h === 'm.youtube.com' || h === 'youtube-nocookie.com' ||
+          h === 'www.youtube-nocookie.com') {
+        return u.pathname + u.search + u.hash;
+      }
+    } catch (e) {}
+    return url;
+  }
+
+  TT.relay = 0;
+  TT.relayFirst = '';
+  function noteRelay(url) {
+    TT.relay++;
+    if (!TT.relayFirst && url) {
+      TT.relayFirst = String(url).slice(0, 160);
+      report('relay', { url: TT.relayFirst });
+    }
+  }
+
+  // Upload streaming (fetch(body: ReadableStream), duplex:'half') is only
+  // allowed by Chromium over HTTP/2+. This proxy is HTTP/1.1 on the LAN, so
+  // Chromium fails those UMP POSTs with ERR_ALPN_NEGOTIATION_FAILED. The UMP
+  // request bodies are small protobufs, so read them first and send a normal
+  // body. Responses still stream normally.
+  var BODY_LIMIT = 1024 * 1024;
+  function bufferedFetch(native, url, req) {
+    return req.arrayBuffer().then(function (buf) {
+      if (buf.byteLength > BODY_LIMIT) throw new Error('request body too large');
+      var init = {
+        method: req.method,
+        headers: req.headers,
+        body: buf,
+        credentials: req.credentials,
+        cache: req.cache,
+        redirect: req.redirect,
+        mode: 'cors',
+        signal: req.signal,
+      };
+      if (req.keepalive) init.keepalive = true;
+      return native.call(window, url, init);
+    }, function () {
+      return native.call(window, req);
+    }).catch(function (err) {
+      report('fetcherr', { url: String(url).slice(0, 120), msg: String(err).slice(0, 120) });
+      throw err;
+    });
+  }
+
+  // Buffered fallback for streaming request bodies with a string URL + init.
+  // (Request objects go through bufferedFetch above.)
+  function bufferedInit(native, url, init) {
+    var body = init.body;
+    return new Response(body).arrayBuffer().then(function (buf) {
+      if (buf.byteLength > BODY_LIMIT) throw new Error('request body too large');
+      var next = {};
+      for (var k in init) {
+        if (Object.prototype.hasOwnProperty.call(init, k)) next[k] = init[k];
+      }
+      next.body = buf;
+      delete next.duplex;
+      return native.call(window, url, next);
+    }, function () {
+      return native.call(window, url, init);
+    }).catch(function (err) {
+      report('fetcherr', { url: String(url).slice(0, 120), msg: String(err).slice(0, 120) });
+      throw err;
+    });
+  }
+
+  try {
+    var xhrOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      var next = relayUrl(url);
+      if (next !== url) noteRelay(next);
+      var args = Array.prototype.slice.call(arguments);
+      args[1] = next;
+      var xhr = this;
+      xhr.addEventListener('error', function () {
+        report('xhrerror', { url: String(next).slice(0, 160) });
+      });
+      return xhrOpen.apply(this, args);
+    };
+  } catch (e) {}
+
+  try {
+    var nativeFetch = window.fetch;
+    if (typeof nativeFetch === 'function') {
+      window.fetch = function (input, init) {
+        var original = null;
+        var nextUrl = '';
+        var changed = false;
+        try {
+          if (typeof input === 'string') {
+            nextUrl = relayUrl(input);
+            if (nextUrl !== input) { noteRelay(nextUrl); input = nextUrl; changed = true; }
+          } else if (input && typeof input === 'object' && input.url) {
+            nextUrl = relayUrl(input.url);
+            if (nextUrl !== input.url) { noteRelay(nextUrl); original = input; input = nextUrl; changed = true; }
+          }
+        } catch (e) {}
+        if (original) {
+          // Request object: preserve method/headers/signal. A body (including a
+          // ReadableStream) is buffered so HTTP/1.1 can send it.
+          if (original.body) return bufferedFetch(nativeFetch, nextUrl, original);
+          try { return nativeFetch.call(this, new Request(nextUrl, original)); } catch (e) {}
+        }
+        if (changed && init && init.body &&
+            typeof init.body.getReader === 'function') {
+          return bufferedInit(nativeFetch, nextUrl, init);
+        }
+        return nativeFetch.call(this, input, init);
+      };
+    }
+  } catch (e) {}
+
+  try {
+    var nativeBeacon = navigator.sendBeacon;
+    if (typeof nativeBeacon === 'function') {
+      navigator.sendBeacon = function (url, data) {
+        try { url = relayUrl(url); } catch (e) {}
+        return nativeBeacon.call(navigator, url, data);
+      };
+    }
+  } catch (e) {}
+
+  // Capability probe. If EME/Widevine is the reason playback never starts, the
+  // boot line will show `secure:false` and/or `eme:false` on the TV.
+  function probe() {
+    var out = {};
+    try { out.secure = !!window.isSecureContext; } catch (e) {}
+    try { out.eme = typeof navigator.requestMediaKeySystemAccess === 'function'; } catch (e) {}
+    try { out.mse = !!(window.MediaSource || window.ManagedMediaSource); } catch (e) {}
+    try {
+      var v = document.createElement('video');
+      out.h264 = v.canPlayType('video/mp4; codecs="avc1.42E01E"') || 'no';
+      out.vp9 = v.canPlayType('video/webm; codecs="vp9"') || 'no';
+      out.av1 = v.canPlayType('video/mp4; codecs="av01.0.05M.08"') || 'no';
+    } catch (e) {}
+    return out;
+  }
+
+  // Best-effort fullscreen for a Home-tile launch. It only runs once, after the
+  // first remote key/click, so it never fights the app for focus.
+  function goFullscreen() {
+    try {
+      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+        document.documentElement.requestFullscreen().catch(function () {});
+      }
+    } catch (e) {}
+  }
+  try {
+    window.addEventListener('keydown', goFullscreen, { once: true });
+    window.addEventListener('pointerdown', goFullscreen, { once: true });
+  } catch (e) {}
 
   // --- 1. Navigator identity ------------------------------------------------
   function defineGetter(obj, name, getter) {
@@ -340,6 +531,43 @@
     }
   }
 
+  // --- 5b. DOM ad cleanup (backup to the JSON/InnerTube stripping) ----------
+  function injectAdCss() {
+    try {
+      if (document.getElementById('__tt_adcss')) return;
+      var st = document.createElement('style');
+      st.id = '__tt_adcss';
+      st.textContent = '#player-ads,#masthead-ad,ytd-ad-slot-renderer,' +
+        'ytd-display-ad-renderer,ytd-promoted-sparkles-web-renderer,' +
+        'ytd-promoted-sparkles-text-search-renderer,' +
+        'ytd-in-feed-ad-layout-renderer,ytm-promoted-sparkles-web-renderer,' +
+        '.ytp-ad-overlay-container,.ytp-ad-image-overlay,.ytp-ad-text-overlay' +
+        '{display:none!important;visibility:hidden!important}';
+      (document.head || document.documentElement).appendChild(st);
+    } catch (e) {}
+  }
+
+  function skipDomAd() {
+    try {
+      var player = document.querySelector('.html5-video-player');
+      var showing = player && player.classList &&
+        player.classList.contains('ad-showing');
+      if (!showing) return;
+      var btn = document.querySelector('.ytp-ad-skip-button,' +
+        '.ytp-ad-skip-button-modern,.ytp-skip-ad-button');
+      if (btn) {
+        btn.click();
+        report('ad-skip', { how: 'button' });
+        return;
+      }
+      var v = watchedVideo || document.querySelector('video');
+      if (v && isFinite(v.duration) && v.duration > 0) {
+        try { v.currentTime = v.duration; } catch (e) {}
+        report('ad-skip', { how: 'seek', dur: Math.round(v.duration) });
+      }
+    } catch (e) {}
+  }
+
   // --- 6. Diagnostics and playback watch -----------------------------------
   function watchVideo() {
     var v = null;
@@ -386,27 +614,61 @@
         msg: String(v.error && v.error.message || '').slice(0, 160),
       });
     });
+    v.addEventListener('encrypted', function (e) {
+      report('encrypted', { init: String(e.initDataType || '') });
+    });
+  }
+
+  function describe(value) {
+    if (value == null) return '';
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    try {
+      if (value && typeof value.message === 'string') {
+        var out = value.message;
+        if (value.name && value.name !== 'Error') out = value.name + ': ' + out;
+        if (value.status) out += ' status=' + value.status;
+        if (value.code) out += ' code=' + value.code;
+        return out;
+      }
+      return JSON.stringify(value);
+    } catch (e) {
+      try { return String(value); } catch (e2) { return '[unserializable]'; }
+    }
   }
 
   window.addEventListener('error', function (e) {
+    var detail = (e && e.error) ? describe(e.error) : String(e && e.message || '');
     report('error', {
-      msg: String(e.message || '').slice(0, 200),
-      src: String(e.filename || '').slice(0, 120),
-      line: e.lineno || 0,
+      msg: detail.slice(0, 300),
+      src: String((e && e.filename) || '').slice(0, 120),
+      line: (e && e.lineno) || 0,
     });
   });
   window.addEventListener('unhandledrejection', function (e) {
-    var reason = e && e.reason;
-    report('rejection', {
-      msg: String((reason && reason.message) || reason || '').slice(0, 200),
-    });
+    report('rejection', { msg: describe(e && e.reason).slice(0, 300) });
   });
 
   setInterval(function () {
+    injectAdCss();
     watchVideo();
     loadSponsorSegments();
     skipSponsor();
+    skipDomAd();
   }, 500);
 
-  report('boot', { avc: TT.avc, ua: TT.ua ? 'cobalt' : 'native' });
+  try {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', injectAdCss, { once: true });
+    } else {
+      injectAdCss();
+    }
+  } catch (e) {}
+
+  var boot = { mode: TT.mode, avc: TT.avc, ua: TT.ua ? 'spoof' : 'native', relay: TT.mediaRelay };
+  var caps = probe();
+  for (var cap in caps) {
+    if (Object.prototype.hasOwnProperty.call(caps, cap)) boot[cap] = caps[cap];
+  }
+  report('boot', boot);
 })();
