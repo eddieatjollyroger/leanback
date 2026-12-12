@@ -29,6 +29,14 @@ const HTTPS_ORIGIN = Boolean(TLS_KEY && TLS_CERT) ||
 // default so YouTube serves the app the device expects. Set UPSTREAM_UA (or
 // SPOOF_UA=1) only to force a specific UA.
 const SPOOF_UA = process.env.SPOOF_UA === '1' || Boolean(process.env.UPSTREAM_UA);
+// YouTube serves the 10-foot Leanback app at /tv only to TV user agents. A
+// desktop/Chrome UA gets a "install the official app" page that then leaves
+// the proxy. Requests belonging to the /tv UI therefore use this UA. The
+// desktop web UI at / keeps the device's real UA. Set TV_UA='' to disable.
+const TV_UA = process.env.TV_UA === undefined
+  ? 'Mozilla/5.0 (Linux; Android 9; SHIELD Android TV) AppleWebKit/537.36 ' +
+    '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+  : process.env.TV_UA;
 const REWRITE_SECURE_COOKIES = process.env.REWRITE_SECURE_COOKIES !== '0';
 const SPOOF_UA_VALUE = process.env.UPSTREAM_UA ||
   'Mozilla/5.0 (Linux arm64-v8a; Android 10) Cobalt/25.lts.30.1034958-gold ' +
@@ -82,6 +90,12 @@ const DROP_HEADERS = new Set([
 
 function log(...args) {
   console.log(new Date().toISOString(), ...args);
+}
+
+// Printable preview of a short protobuf/error body for diagnostics. Binary
+// bytes become '.', but field names and messages stay readable.
+function asciiPreview(buf) {
+  return buf.toString('latin1').replace(/[^\x20-\x7e]/g, '.').slice(0, 400);
 }
 
 function json(res, status, obj) {
@@ -168,10 +182,21 @@ function rewriteSetCookie(value) {
 }
 
 function upstreamCookieHeader(value) {
-  if (HTTPS_ORIGIN || !REWRITE_SECURE_COOKIES) return value;
-  return String(value)
+  // TT_UI is local to the proxy: it selects the upstream UA for /tv vs /.
+  // Never leak it to YouTube.
+  const parts = String(value || '').split(/;\s*/)
+    .filter((p) => p && !/^TT_UI=/i.test(p));
+  let out = parts.join('; ');
+  if (HTTPS_ORIGIN || !REWRITE_SECURE_COOKIES) return out;
+  return out
     .replace(/(^|;\s*)TT_Secure-([^=]+)=/g, '$1__Secure-$2=')
     .replace(/(^|;\s*)TT_Host-([^=]+)=/g, '$1__Host-$2=');
+}
+
+function uiCookie(pathname) {
+  return /^\/tv(?:$|\/)/.test(pathname)
+    ? 'TT_UI=tv; Path=/; SameSite=Lax'
+    : 'TT_UI=web; Path=/; SameSite=Lax';
 }
 
 function rewriteLocation(value) {
@@ -354,7 +379,7 @@ function rewriteInlinePlayer(html) {
   return { html: out, removed };
 }
 
-function rewriteHtml(html, avc) {
+function rewriteHtml(html, avc, mode) {
   const inline = rewriteInlinePlayer(html);
   if (inline.removed) {
     log('inline rewrite', 'ads=' + inline.removed);
@@ -369,7 +394,8 @@ function rewriteHtml(html, avc) {
   html = html.replace(/<base\b[^>]*>/gi, '');
   const boot = '<link rel="manifest" href="/__tt/manifest.webmanifest">' +
     '<meta name="theme-color" content="#0f0f0f">' +
-    '<script>window.__TT_PROXY__=true;window.__TT_MODE__="web";window.__TT_MEDIA_RELAY__=true;' +
+    '<script>window.__TT_PROXY__=true;window.__TT_MODE__=' + JSON.stringify(mode || 'web') +
+    ';window.__TT_MEDIA_RELAY__=true;' +
     'window.__TT_UA__=' + JSON.stringify(SPOOF_UA ? SPOOF_UA_VALUE : '') + ';' +
     'window.__TT_AVC__=' + (avc ? 'true' : 'false') + ';</script>' +
     '<script src="/__tt/inject.js"></script>';
@@ -440,7 +466,10 @@ function forward(req, res, target, url) {
   }
   headers.host = target.host;
   headers['accept-encoding'] = 'identity';
+  const tvRequest = /^\/tv(?:$|\/)/.test(url.pathname) ||
+    /(?:^|;\s*)TT_UI=tv(?:;|$)/.test(String(req.headers.cookie || ''));
   if (SPOOF_UA) headers['user-agent'] = SPOOF_UA_VALUE;
+  else if (tvRequest && TV_UA) headers['user-agent'] = TV_UA;
   else if (!headers['user-agent']) headers['user-agent'] = DEFAULT_UA;
   // The UMP handshake is sent without an Origin header; adding one can change
   // how googlevideo answers. Keep Origin only for youtube.com API requests.
@@ -450,6 +479,23 @@ function forward(req, res, target, url) {
   if (headers.cookie) headers.cookie = upstreamCookieHeader(headers.cookie);
 
   const isGv = url.pathname.startsWith(GV_PREFIX);
+  if (isGv && req.method === 'POST') {
+    log('ump req', target.host,
+      'cl=' + (headers['content-length'] || '-'),
+      'ct=' + (headers['content-type'] || '-'),
+      'ce=' + (headers['content-encoding'] || '-'),
+      'range=' + (headers['range'] || '-'));
+  }
+  // The 10-foot client asks YouTube to play without its Cobalt attestation, so
+  // YouTube answers CONTENT_CHECK_REQUIRED ("requested from outside the YouTube
+  // app") and the TV UI stops before loading media. The client would resend the
+  // same request with contentCheckOk once the user confirms; doing that on the
+  // server makes the TV app play directly and is what the web client already
+  // does by default. Only the TV player POST is touched.
+  const playerPost = tvRequest && req.method === 'POST' &&
+    url.pathname === '/youtubei/v1/player' && !headers['content-encoding'];
+  if (playerPost) delete headers['content-length'];
+
   const requester = target.protocol === 'http:' ? http.request : https.request;
   const agent = target.protocol === 'http:' ? httpAgent : httpsAgent;
   const upReq = requester(target, {
@@ -459,14 +505,64 @@ function forward(req, res, target, url) {
     maxHeaderSize: 128 * 1024,
   }, (upRes) => onUpstream(req, res, upRes, url));
 
-  upReq.setTimeout(isGv ? 120_000 : 45_000, () => upReq.destroy(new Error('upstream timeout')));
+  // UMP is a long-lived, bidirectional POST. The player leaves it idle for
+  // minutes while paused or while its buffer is full, then reuses the same
+  // stream. Destroying it on an idle timeout makes the player show
+  // "Something went wrong" and never recover. Lounge polling is also
+  // long-lived by design. Only ordinary page/API traffic gets a short idle
+  // timeout.
+  const longLived = isGv || /^\/api\/lounge\/bc\//.test(url.pathname);
+  if (!longLived) {
+    upReq.setTimeout(45_000, () => upReq.destroy(new Error('upstream timeout')));
+  }
   upReq.on('error', (err) => {
     log('proxy error', req.method, url.pathname, String(err.message || err));
     if (!res.headersSent) text(res, 502, 'upstream error\n');
     else res.destroy();
   });
   req.on('aborted', () => upReq.destroy());
-  req.pipe(upReq);
+  res.on('close', () => {
+    // Client navigated away or the media element dropped the stream. Release
+    // the upstream socket instead of leaving it open until the OS reaps it.
+    if (!res.writableEnded) upReq.destroy();
+  });
+  if (playerPost) {
+    const chunks = [];
+    let size = 0;
+    let aborted = false;
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      size += chunk.length;
+      if (size > 2 * 1024 * 1024) {
+        aborted = true;
+        // Unexpectedly large player request: pass through untouched.
+        upReq.setHeader('content-length', size);
+        upReq.write(chunk);
+        req.pipe(upReq);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (aborted) return;
+      let body = Buffer.concat(chunks);
+      try {
+        const json = JSON.parse(body.toString('utf8'));
+        if (json && typeof json === 'object') {
+          if (json.contentCheckOk !== true) json.contentCheckOk = true;
+          if (json.racyCheckOk !== true) json.racyCheckOk = true;
+          body = Buffer.from(JSON.stringify(json));
+          log('player request', 'contentCheckOk');
+        }
+      } catch (e) {
+        log('player request parse', String(e.message || e));
+      }
+      upReq.setHeader('content-length', body.length);
+      upReq.end(body);
+    });
+  } else {
+    req.pipe(upReq);
+  }
 }
 
 function onUpstream(req, res, up, url) {
@@ -580,8 +676,11 @@ function onUpstream(req, res, up, url) {
       let body = decoded.toString('utf8');
       let nFormats = 0;
       let adsRemoved = 0;
+      let playability = '';
       try {
         const json = JSON.parse(body);
+        playability = String(json && json.playabilityStatus &&
+          json.playabilityStatus.status || '');
         const sd = json && json.streamingData;
         if (sd) nFormats = (sd.adaptiveFormats || []).length;
         adsRemoved = stripInnerTubeAds(json);
@@ -597,7 +696,7 @@ function onUpstream(req, res, up, url) {
       res.writeHead(status, headers);
       res.end(out);
       log('player rewrite', 'ads=' + adsRemoved, 'adaptive=' + nFormats,
-        decoded.length + '->' + out.length);
+        'status=' + (playability || '-'), decoded.length + '->' + out.length);
     });
     return;
   }
@@ -659,12 +758,27 @@ function onUpstream(req, res, up, url) {
 
   if (isMedia) {
     let sent = 0;
-    up.on('data', (chunk) => { sent += chunk.length; });
+    let captured = 0;
+    const head = [];
+    up.on('data', (chunk) => {
+      sent += chunk.length;
+      if (captured < 2048) {
+        const take = chunk.subarray(0, 2048 - captured);
+        head.push(Buffer.from(take));
+        captured += take.length;
+      }
+    });
     res.on('finish', () => {
       log('ump', req.method, status, 'sent=' + sent,
         'cl=' + (up.headers['content-length'] || '-'),
         'te=' + (up.headers['transfer-encoding'] || '-'),
+        'reqcl=' + (req.headers['content-length'] || '-'),
+        'reqct=' + (req.headers['content-type'] || '-'),
+        'ctype=' + String(up.headers['content-type'] || '-').slice(0, 40),
         String(url.pathname).slice(-24));
+      if (sent > 0 && sent <= 4096) {
+        log('ump body', sent, asciiPreview(Buffer.concat(head)));
+      }
     });
   }
   if (isHead || noBody || !injectable) {
@@ -714,11 +828,16 @@ function onUpstream(req, res, up, url) {
       res.end(buf);
       return;
     }
-    const body = Buffer.from(rewriteHtml(html, avc));
+    const mode = /^\/tv(?:$|\/)/.test(url.pathname) ? 'tv' : 'web';
+    const body = Buffer.from(rewriteHtml(html, avc, mode));
     const headers = cleanHeaders(up.headers);
     delete headers['content-encoding'];
     headers['cache-control'] = 'no-store';
     headers['content-length'] = body.length;
+    const cookie = uiCookie(url.pathname);
+    const cookies = headers['set-cookie'];
+    headers['set-cookie'] = (Array.isArray(cookies) ? cookies : cookies ? [cookies] : [])
+      .concat(cookie);
     res.writeHead(status, headers);
     res.end(body);
     log('html', url.pathname, status, html.length + '->' + body.length);
@@ -861,11 +980,9 @@ function handle(req, res) {
     return text(res, 400, 'bad request\n');
   }
 
-  if (url.pathname === '/tv') {
-    // Legacy tile target: the web app now lives at the root.
-    res.writeHead(302, { location: '/' });
-    return res.end();
-  }
+  // /tv is the 10-foot Leanback UI. It works through this proxy now that UMP
+  // requests are relayed, so keep it as the primary Home-tile target. The
+  // desktop web UI remains at /.
   if (url.pathname === '/__tt/health') return health(res);
   // YouTube TV sends a lot of telemetry and casting traffic. It is not needed
   // for playback, and some of these calls hang when the client fingerprint is

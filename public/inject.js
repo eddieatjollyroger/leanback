@@ -30,6 +30,8 @@
   var watchedVideo = null;
   var lastWaiting = 0;
   var lastStalled = 0;
+  var lastErrorUi = '';
+  var lastPlayerState = -1;
 
   function idFromUrl() {
     try {
@@ -619,6 +621,46 @@
     });
   }
 
+  // YouTube's own error card ("Something went wrong") is not a <video> error,
+  // so report its text separately. This is what distinguishes a player/API
+  // failure from a stalled media element.
+  function checkErrorUi() {
+    try {
+      var el = document.querySelector('.ytp-error-content, .ytp-error');
+      if (!el) { lastErrorUi = ''; return; }
+      var msg = String(el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+      if (!msg || msg === lastErrorUi) return;
+      lastErrorUi = msg;
+      var v = watchedVideo || document.querySelector('video');
+      report('tverrorui', {
+        msg: msg,
+        t: v ? Math.round(v.currentTime || 0) : 0,
+        rs: v ? v.readyState : 0,
+        ns: v ? v.networkState : 0,
+        h: v ? (v.videoHeight || 0) : 0,
+      });
+    } catch (e) {}
+  }
+
+  // Player state changes show pause/buffer/ended transitions that the media
+  // element events miss (e.g. YouTube pausing itself).
+  function checkPlayerState() {
+    try {
+      var p = document.getElementById('movie_player');
+      if (!p || typeof p.getPlayerState !== 'function') return;
+      var s = p.getPlayerState();
+      if (s === lastPlayerState) return;
+      lastPlayerState = s;
+      var v = watchedVideo || document.querySelector('video');
+      report('state', {
+        s: s,
+        t: v ? Math.round(v.currentTime || 0) : 0,
+        rs: v ? v.readyState : 0,
+        ns: v ? v.networkState : 0,
+      });
+    } catch (e) {}
+  }
+
   function describe(value) {
     if (value == null) return '';
     if (typeof value === 'string') return value;
@@ -655,6 +697,8 @@
     loadSponsorSegments();
     skipSponsor();
     skipDomAd();
+    checkErrorUi();
+    checkPlayerState();
   }, 500);
 
   try {

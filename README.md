@@ -1,48 +1,67 @@
-# YouTube web proxy for VIDAA (self-hosted)
+# YouTube TV proxy for VIDAA (self-hosted)
 
-This serves the normal `www.youtube.com` web player through a small Node
-process on the Pi. The TV opens one URL, the proxy strips CSP, removes ad slots
-from InnerTube responses, injects a compatibility shim, and relays UMP media so
-the browser can play it from a LAN origin.
+This serves YouTube's 10-foot Leanback app (`/tv`) and the normal web player
+(`/`) through a small Node process on the Pi. The TV opens one URL; the proxy
+strips CSP, rewrites the player/experiment responses, injects a compatibility
+shim, removes ad slots from InnerTube responses, and relays UMP media so the
+browser can play it from a LAN origin.
 
 It does **not** use TizenTube code. TizenTube is GPL-3.0 and depends on Tizen
 APIs; this is a dependency-free reimplementation of the useful behavior.
 
-## Why the web player
+## What the TV opens
 
-The `/tv` (Leanback/Cobalt) app was tried first and abandoned: its player uses
-UMP/onesie, a bidirectional streaming POST that the TV-side client speaks but a
-plain page cannot. It also gates playback on Cobalt checks and sign-in.
+- `/tv` — the real Leanback UI. Two things are needed and both are handled by
+  this server:
+  1. YouTube only serves `/tv` to a TV user agent. The proxy sends one for
+     requests that belong to the `/tv` UI; the choice is remembered in the
+     local `TT_UI` cookie so the web UI at `/` keeps the device's own UA.
+  2. The app asks YouTube to play with `attestationRequest.omitBotguardData`
+     and therefore gets `CONTENT_CHECK_REQUIRED` ("…was requested from outside
+     the YouTube app"). The server adds `contentCheckOk`/`racyCheckOk` to the
+     `/youtubei/v1/player` POST, which is what the client does after the user
+     confirms. Playback then returns `playabilityStatus=OK`.
+- `/` — the normal web player, kept as a fallback. It needs no UA override and
+  uses the same shim and media relay.
 
-The standard web player works, with one constraint: its adaptive formats have
-**no plain media URL** and **no cipher** — playback goes through
-`serverAbrStreamingUrl` (UMP, a POST to `googlevideo`). The browser cannot make
-that call cross-origin, so:
+Both UIs play through the same `/__tt/gv/` relay: the player's adaptive formats
+have **no plain media URL** and **no cipher** — playback goes through
+`serverAbrStreamingUrl` (UMP, a bidirectional POST to `googlevideo`). The
+browser cannot make that call cross-origin, so:
 
 - the server keeps `serverAbrStreamingUrl` **absolute** (the player only enables
   UMP when it recognizes a googlevideo endpoint),
 - the client shim rewrites the actual request to `/__tt/gv/...`,
 - the server forwards it to `googlevideo` over HTTP/1.1 and streams the reply.
 
-The tradeoff the user accepted: desktop-style web UI instead of the 10-foot
-Leanback grid, in exchange for reliable playback.
+UMP streams are long-lived and bidirectional: the player leaves one idle for
+minutes while paused or buffered, then reuses it. `/__tt/gv/*` and
+`/api/lounge/bc/*` therefore have **no upstream idle timeout**; everything else
+still times out after 45 s. Killing the UMP stream on idle is what produced the
+intermittent "Something went wrong" and endless reconnects.
 
 ## What works (verified locally)
 
-- `/watch?v=…` loads the real web player with `playabilityStatus=OK` and 34
-  adaptive formats.
+- `/tv` boots the Leanback app (`YouTube na TV`, ~230 KB) with `mode:"tv"`.
+- `/tv#/watch?v=…` reaches the player: `player rewrite … status=OK`,
+  14 adaptive formats, `tv playing`, and `ump POST 200
+  application/vnd.yt-ump` responses.
+- Pausing for 150 s and resuming does not trigger an upstream timeout.
+- `/watch?v=…` (web UI) loads the real web player with `playabilityStatus=OK`
+  and 34 adaptive formats.
 - The shim relays `videoplayback` UMP POSTs: `200 application/vnd.yt-ump`,
   ~1 MB streamed, `video.readyState=4`, buffer grows to ~20 s.
 - `gstatic` lottie/icons and `generateIT` calls go through the same relay (no
-  CORS/XHR errors in a clean run).
+  CORS/XHR errors in a clean run; the only expected `xhrerror` is the
+  `googleads.g.doubleclick.net/pagead/id` ad beacon, which is blocked).
 - Inline `ytInitialPlayerResponse` and `/youtubei/v1/player` ad arrays are
   removed server-side; DOM ads are hidden client-side.
 
 ## URLs
 
 ```text
-http://192.168.1.69:8500/              # web YouTube (proxied)
-http://192.168.1.69:8500/tv            # 302 -> / (keeps the existing tile)
+http://192.168.1.69:8500/tv            # Leanback UI (Home-tile target)
+http://192.168.1.69:8500/              # web YouTube fallback (proxied)
 http://192.168.1.69:8500/__tt/health   # health check
 ```
 
@@ -130,7 +149,10 @@ Events to look for:
 - `tv waiting` / `tv stalled` — buffering; includes current height
 - `tv videoerror` — media element error
 - `tv relay` / `relay` — a media URL was rewritten to `/__tt/gv/`
-- `ump POST` — relayed UMP response and byte count (server log)
+- `ump req` / `ump POST` — relayed UMP request and response with byte count
+- `player request contentCheckOk` — the TV player request was patched so
+  YouTube returns `status=OK` instead of the content check prompt
+- `player rewrite … status=… adaptive=…` — player JSON seen by the proxy
 - `tv ads` — an ad array was cleared
 - `tv sponsor-segments` / `tv sponsor-skip` — SponsorBlock worked
 - `tv rejection` / `xhrerror` / `fetcherr` — something the shim could not route
@@ -186,6 +208,7 @@ self-signed certificate will not work.
 | `UPSTREAM` | `https://www.youtube.com` | Fixed upstream; do not point at other hosts |
 | `UPSTREAM_UA` | empty | Force an upstream user agent (implies `SPOOF_UA`) |
 | `SPOOF_UA` | `0` | `1` also overrides `navigator.userAgent` in the page |
+| `TV_UA` | SHIELD Android TV UA | Upstream UA for requests that belong to `/tv` (set empty to send the device UA) |
 | `FORCE_AVC` | `1` | Filter formats to H.264 where the response exposes choices |
 | `PUBLIC_ORIGIN` | empty | Public HTTPS origin, for cookie security |
 | `REWRITE_SECURE_COOKIES` | `1` | Rename `__Secure-`/`__Host-` cookies over HTTP |
@@ -213,22 +236,28 @@ self-signed certificate will not work.
   flow jumps to `accounts.google.com`, the TV leaves the proxy; use HTTPS.
 - **DRM.** Free videos may play over HTTP; rented/DRM titles need a secure
   context and Widevine.
-- **Codecs.** The web player negotiates formats inside UMP. The AVC filter only
+- **Codecs.** Both UIs negotiate formats inside UMP. The AVC filter only
   affects responses that expose codec choices, so treat `tt_avc` as best-effort
   and watch the reported height in `tv playing`.
+- **Content check.** The `/tv` playback patch assumes the player request is
+  plain JSON without `content-encoding`. If YouTube changes that, the TV shows
+  its own confirmation screen; pressing OK there still plays.
 - **First load.** The watch page is large (~1.5 MB) and rebuilt on every load;
   the TV may take a few seconds before the player appears.
 
 ## Next tests (on the TV)
 
-1. Open `http://192.168.1.69:8500/tv`. It should redirect to the web YouTube
-   home and render, not show an App Store / unsupported-browser page.
-2. Open a normal video. In the Pi log, look for `tv relay`, `ump POST 200`, and
-   `tv playing`. Video bytes now come through the Pi, so `ump POST` byte counts
-   should grow.
-3. If it stalls, report the `tv waiting` height and any `tv videoerror`,
+1. Open `http://192.168.1.69:8500/tv`. It should show the Leanback home
+   ("YouTube on TV"), not an App Store / unsupported-browser page and not the
+   desktop web home.
+2. Open a normal video. In the Pi log, look for `player request contentCheckOk`,
+   `player rewrite … status=OK`, `tv relay`, `ump POST 200`, and `tv playing`.
+   Video bytes come through the Pi, so `ump POST` byte counts should grow.
+3. Pause for a couple of minutes, then resume. There should be no
+   `proxy error … upstream timeout` and playback should continue.
+4. If it stalls, report the `tv waiting` height and any `tv videoerror`,
    `xhrerror`, or `fetcherr` lines.
-4. If ads remain, note whether they are UI slots (removed) or burned into the
+5. If ads remain, note whether they are UI slots (removed) or burned into the
    stream (not removable here).
-5. If SponsorBlock fires, look for `tv sponsor-skip`. Disable it if it ever
+6. If SponsorBlock fires, look for `tv sponsor-skip`. Disable it if it ever
    stalls playback.
