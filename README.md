@@ -49,10 +49,13 @@ intermittent "Something went wrong" and endless reconnects.
   made every icon render as an empty box).
 - The red `NO DEBUG ACCESS` watermark the shell draws at the bottom-left is
   hidden by the shim; it is a debug-service message, not a playback error.
-- Remote **Back** leaves a playing video. The shell treats back as "show/hide
-  the player HUD", so the shim catches the TV back key on the watch route,
-  stops the shell from seeing it, and replays the shell's own back action; if
-  that does not leave the route it reloads `/tv#/`. Back elsewhere is untouched.
+- Remote **Back** behaves like a TV app: with the player HUD open it dismisses
+  the HUD, and with the HUD closed it leaves the video. The shell treats back
+  as "show/hide the HUD" and never leaves, so the shim catches the TV back key
+  on the watch route and replays the shell's own back action. A reload of
+  `/tv#/` is used only if that fails to leave the watch view (some TV browsers
+  keep the old watch document painted after a history change), never on the
+  HUD-dismiss press. Back elsewhere is untouched.
 - `/tv#/watch?v=…` reaches the player: `player rewrite … status=OK`,
   14 adaptive formats, `tv playing`, and `ump POST 200
   application/vnd.yt-ump` responses.
@@ -191,8 +194,9 @@ Events to look for:
 - `tv ads` — an ad array was cleared
 - `tv sponsor-segments` / `tv sponsor-skip` — SponsorBlock worked
 - `tv rejection` / `xhrerror` / `fetcherr` — something the shim could not route
-- `tv tvback` — the remote's back key was handled on a playing video, with its
+- `tv tvback` — the remote's back key left a playing video, with its
   `code`/`key`; this is how to confirm which code the TV sends
+- `tv tvback-hud` — back only dismissed the player HUD (the next press exits)
 - `tv tvkey` — a non-arrow, non-back key was seen once (diagnostic)
 - `tv tvpop` / `tv tvstale` — a history change, and a watch view that stayed on
   screen after the URL changed (the shim then reloads the app at `#/`)

@@ -572,6 +572,7 @@
   var TV_BACK_CODES = { 4: 1, 8: 1, 27: 1, 166: 1, 461: 1, 10009: 1 };
   var TV_BACK_NAMES = /^(?:esc|escape|back|goback|browserback|backspace)$/i;
   var tvBackBusy = 0;
+  var tvForceExit = 0;
   var tvKeySeen = {};
 
   function isWatchRoute() {
@@ -597,11 +598,25 @@
     } catch (e) { return false; }
   }
 
+  // The HUD is the player's overlay (title/channel block) that any key press
+  // brings up. While it is on screen, back should only dismiss it; the next
+  // press then leaves the video. Detecting it lets the shell handle that first
+  // press itself instead of forcing a reload.
+  function tvHudVisible() {
+    try {
+      var el = document.querySelector('ytlr-watch-metadata');
+      if (!el) return false;
+      var r = el.getBoundingClientRect();
+      if (r.width < 40 || r.height < 12) return false;
+      var cs = getComputedStyle(el);
+      return cs.visibility !== 'hidden' && cs.display !== 'none' &&
+        +cs.opacity > 0.05;
+    } catch (e) { return false; }
+  }
+
   // The shell's own back action is what knows how to restore the previous
-  // screen; replay it as Escape. If it does not leave the video, the URL is
-  // reset and the document reloaded, because on some TV browsers a history
-  // change alone leaves the old watch view on screen.
-  function exitWatch() {
+  // screen; replay it as Escape.
+  function replayBack() {
     try {
       var target = document.activeElement || document.body;
       var evt = new KeyboardEvent('keydown', {
@@ -614,6 +629,13 @@
       } catch (e) {}
       target.dispatchEvent(evt);
     } catch (e) {}
+  }
+
+  // If replaying back does not leave the video, reset the URL and reload: on
+  // some TV browsers a history change alone leaves the old watch view on
+  // screen. The reload is a last resort, never the first press.
+  function exitWatch() {
+    replayBack();
     setTimeout(function () {
       if (!isWatchRoute() && !watchVisible()) return;
       try { location.hash = '#/'; } catch (e) {}
@@ -622,20 +644,40 @@
       } catch (e) {
         try { location.href = location.pathname + '?exit=1#/'; } catch (e2) {}
       }
-    }, 700);
+    }, 1200);
   }
 
   function tvBack(e) {
     if (TT.mode !== 'tv' || tvBackBusy) return;
     if (!isWatchRoute() || !isTvBackKey(e)) return;
+    var code = (e.keyCode || e.which) || 0;
+    var key = String(e.key || '').slice(0, 16);
+    // With the HUD open, back dismisses the HUD only. Replay that alone, so no
+    // exit and no reload happens yet; the next press leaves the video.
+    if (tvHudVisible() && !tvForceExit) {
+      try {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+      } catch (err) {}
+      report('tvback-hud', { code: code, key: key });
+      tvKeySeen[code] = 1;
+      tvBackBusy = 1;
+      setTimeout(function () { tvBackBusy = 0; }, 1500);
+      replayBack();
+      setTimeout(function () {
+        if (tvHudVisible()) tvForceExit = 1;
+      }, 900);
+      return;
+    }
     try {
       e.preventDefault();
       e.stopPropagation();
       if (e.stopImmediatePropagation) e.stopImmediatePropagation();
     } catch (err) {}
-    var code = (e.keyCode || e.which) || 0;
-    report('tvback', { code: code, key: String(e.key || '').slice(0, 16) });
+    report('tvback', { code: code, key: key });
     tvKeySeen[code] = 1;
+    tvForceExit = 0;
     tvBackBusy = 1;
     setTimeout(function () { tvBackBusy = 0; }, 1500);
     exitWatch();
