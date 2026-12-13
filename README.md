@@ -49,6 +49,10 @@ intermittent "Something went wrong" and endless reconnects.
   made every icon render as an empty box).
 - The red `NO DEBUG ACCESS` watermark the shell draws at the bottom-left is
   hidden by the shim; it is a debug-service message, not a playback error.
+- Remote **Back** leaves a playing video. The shell treats back as "show/hide
+  the player HUD", so the shim catches the TV back key on the watch route,
+  stops the shell from seeing it, and replays the shell's own back action; if
+  that does not leave the route it reloads `/tv#/`. Back elsewhere is untouched.
 - `/tv#/watch?v=…` reaches the player: `player rewrite … status=OK`,
   14 adaptive formats, `tv playing`, and `ump POST 200
   application/vnd.yt-ump` responses.
@@ -187,6 +191,11 @@ Events to look for:
 - `tv ads` — an ad array was cleared
 - `tv sponsor-segments` / `tv sponsor-skip` — SponsorBlock worked
 - `tv rejection` / `xhrerror` / `fetcherr` — something the shim could not route
+- `tv tvback` — the remote's back key was handled on a playing video, with its
+  `code`/`key`; this is how to confirm which code the TV sends
+- `tv tvkey` — a non-arrow, non-back key was seen once (diagnostic)
+- `tv tvpop` / `tv tvstale` — a history change, and a watch view that stayed on
+  screen after the URL changed (the shim then reloads the app at `#/`)
 
 Health:
 

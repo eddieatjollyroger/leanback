@@ -564,6 +564,115 @@
     } catch (e) {}
   }
 
+  // --- 5c. TV remote back ------------------------------------------------
+  // On the TV the shell treats the remote's back key as "show/hide the player
+  // HUD" and never leaves a playing video. Back must dismiss the video, so
+  // catch the TV back key before the shell does and drive the exit ourselves.
+  // The set of codes/keys comes from what VIDAA (and similar) browsers send.
+  var TV_BACK_CODES = { 4: 1, 8: 1, 27: 1, 166: 1, 461: 1, 10009: 1 };
+  var TV_BACK_NAMES = /^(?:esc|escape|back|goback|browserback|backspace)$/i;
+  var tvBackBusy = 0;
+  var tvKeySeen = {};
+
+  function isWatchRoute() {
+    return /#\/watch(?:\?|$)/.test(location.href) ||
+      /[?&]v=[A-Za-z0-9_-]{11}/.test(location.hash);
+  }
+
+  function isTvBackKey(e) {
+    var code = (e && (e.keyCode || e.which)) || 0;
+    if (TV_BACK_CODES[code]) return true;
+    return TV_BACK_NAMES.test(String((e && e.key) || ''));
+  }
+
+  function watchVisible() {
+    try {
+      var el = document.querySelector('ytlr-watch-page');
+      if (!el) return false;
+      var r = el.getBoundingClientRect();
+      if (r.height < 2) return false;
+      var cs = getComputedStyle(el);
+      return cs.visibility !== 'hidden' && cs.display !== 'none' &&
+        +cs.opacity > 0.05;
+    } catch (e) { return false; }
+  }
+
+  // The shell's own back action is what knows how to restore the previous
+  // screen; replay it as Escape. If it does not leave the video, the URL is
+  // reset and the document reloaded, because on some TV browsers a history
+  // change alone leaves the old watch view on screen.
+  function exitWatch() {
+    try {
+      var target = document.activeElement || document.body;
+      var evt = new KeyboardEvent('keydown', {
+        key: 'Escape', code: 'Escape', keyCode: 27, which: 27,
+        bubbles: true, cancelable: true
+      });
+      try {
+        Object.defineProperty(evt, 'keyCode', { get: function () { return 27; } });
+        Object.defineProperty(evt, 'which', { get: function () { return 27; } });
+      } catch (e) {}
+      target.dispatchEvent(evt);
+    } catch (e) {}
+    setTimeout(function () {
+      if (!isWatchRoute() && !watchVisible()) return;
+      try { location.hash = '#/'; } catch (e) {}
+      try {
+        location.reload();
+      } catch (e) {
+        try { location.href = location.pathname + '?exit=1#/'; } catch (e2) {}
+      }
+    }, 700);
+  }
+
+  function tvBack(e) {
+    if (TT.mode !== 'tv' || tvBackBusy) return;
+    if (!isWatchRoute() || !isTvBackKey(e)) return;
+    try {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    } catch (err) {}
+    var code = (e.keyCode || e.which) || 0;
+    report('tvback', { code: code, key: String(e.key || '').slice(0, 16) });
+    tvKeySeen[code] = 1;
+    tvBackBusy = 1;
+    setTimeout(function () { tvBackBusy = 0; }, 1500);
+    exitWatch();
+  }
+
+  // Any other non-navigation key is reported once so an unknown TV back code
+  // shows up in the proxy log instead of failing silently.
+  function tvKeyProbe(e) {
+    if (TT.mode !== 'tv') return;
+    var code = (e.keyCode || e.which) || 0;
+    if (!code || TV_BACK_CODES[code]) return;
+    if (code >= 37 && code <= 40) return;             // arrows
+    if (code === 9 || code === 13 || code === 32) return; // tab/ok/space
+    if ((code >= 48 && code <= 90) ||
+        (code >= 96 && code <= 105)) return;          // letters/digits
+    if (tvKeySeen[code] && Date.now() - tvKeySeen[code] < 5000) return;
+    tvKeySeen[code] = Date.now();
+    report('tvkey', { code: code, key: String(e.key || '').slice(0, 16) });
+  }
+
+  if (TT.mode === 'tv') {
+    window.addEventListener('keydown', tvBack, true);
+    window.addEventListener('keydown', tvKeyProbe, true);
+    // A platform that turns back into history navigation lands here instead.
+    // Some TV browsers change the URL but leave the old watch view painted;
+    // if that happens, make the exit real.
+    window.addEventListener('popstate', function () {
+      report('tvpop', { href: String(location.href).slice(0, 140) });
+      setTimeout(function () {
+        if (isWatchRoute() || !watchVisible()) return;
+        report('tvstale', { href: String(location.href).slice(0, 140) });
+        try { location.hash = '#/'; } catch (e) {}
+        try { location.reload(); } catch (e) {}
+      }, 800);
+    });
+  }
+
   function skipDomAd() {
     try {
       var player = document.querySelector('.html5-video-player');
