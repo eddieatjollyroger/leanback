@@ -13,8 +13,13 @@
   'use strict';
 
   var TT = window.__TT__ = window.__TT__ || {};
-  TT.version = '0.1.0';
-  TT.avc = window.__TT_AVC__ !== false;
+  TT.version = '0.1.1';
+  // Codec policy: 'auto' keeps what this browser reports it can decode,
+  // 'force' keeps H.264 only, 'off' leaves the format list untouched.
+  var avcFlag = window.__TT_AVC__;
+  TT.avcMode = avcFlag === false || avcFlag === 'off' ? 'off'
+    : (avcFlag === true || avcFlag === 'force' ? 'force' : 'auto');
+  TT.avc = TT.avcMode !== 'off';
   TT.ua = window.__TT_UA__ || '';
   TT.mode = window.__TT_MODE__ || 'web';
   // Relay googlevideo/media through this origin. The browser refuses the
@@ -368,29 +373,86 @@
   } catch (e) {}
 
   // --- 4. InnerTube JSON filters -------------------------------------------
-  function forceAvc(streamingData) {
-    if (!streamingData) return;
+  // Adaptive formats are filtered by codec so the player is not offered a
+  // stream this browser cannot decode. In 'auto' mode a codec stays when
+  // canPlayType or MediaSource reports it, and unknown codecs stay too. On a
+  // 4K panel that leaves VP9/AV1 in the list (1440p/2160p); a browser that
+  // only decodes H.264 still gets a clean list. 'force' keeps H.264 only and
+  // 'off' leaves the response untouched.
+  var codecCaps = null;
+  function codecSupport() {
+    if (codecCaps) return codecCaps;
+    var caps = { h264: true, vp9: true, av1: true };
+    try {
+      var v = document.createElement('video');
+      function ok(type) {
+        try {
+          if (v.canPlayType(type)) return true;
+        } catch (e) {}
+        try {
+          return !!(window.MediaSource && MediaSource.isTypeSupported(type));
+        } catch (e) {}
+        return false;
+      }
+      caps.vp9 = ok('video/webm; codecs="vp9"') ||
+        ok('video/mp4; codecs="vp09.00.10.08"') ||
+        ok('video/webm; codecs="vp09.00.10.08"');
+      caps.av1 = ok('video/mp4; codecs="av01.0.05M.08"') ||
+        ok('video/mp4; codecs="av01.0.08M.08"');
+    } catch (e) {}
+    codecCaps = caps;
+    return caps;
+  }
+
+  function codecFamily(format) {
+    var id = String((format && format.vcodec) || '') + ' ' +
+      String((format && format.mimeType) || '');
+    if (/avc1|avc3/i.test(id)) return 'h264';
+    if (/vp0?9/i.test(id)) return 'vp9';
+    if (/av01/i.test(id)) return 'av1';
+    return '';
+  }
+
+  function filterFormats(streamingData, mode) {
+    if (!streamingData || mode === 'off') return;
+    var caps = codecSupport();
+    var max = 0;
+    var kept = {};
     ['formats', 'adaptiveFormats'].forEach(function (key) {
       var list = streamingData[key];
-      if (!Array.isArray(list)) return;
-      var hasAvcVideo = false;
+      if (!Array.isArray(list) || !list.length) return;
       var keep = [];
+      var keptVideo = 0;
       for (var i = 0; i < list.length; i++) {
         var f = list[i] || {};
         var mime = String(f.mimeType || '');
-        var codec = String(f.vcodec || '');
-        if (/^audio\//i.test(mime)) { keep.push(f); continue; }
-        if (/^video\//i.test(mime)) {
-          if (/codecs\s*=\s*"?avc1/i.test(mime) || /^avc1/i.test(codec)) {
-            keep.push(f);
-            hasAvcVideo = true;
-          }
-          continue;
+        if (!/^video\//i.test(mime)) { keep.push(f); continue; }
+        var family = codecFamily(f);
+        var allowed = family
+          ? (mode === 'force' ? family === 'h264' : caps[family] !== false)
+          : true;
+        if (allowed) {
+          keep.push(f);
+          keptVideo++;
+          kept[family || 'other'] = 1;
+          if (f.height > max) max = f.height;
         }
-        keep.push(f);
       }
-      if (hasAvcVideo) streamingData[key] = keep;
+      // Never empty a list: if nothing looks usable, let the player fall back.
+      if (keptVideo) streamingData[key] = keep;
     });
+    if (TT.mode === 'tv') {
+      var vid = TT.videoId || '?';
+      if (!TT.formatLog) TT.formatLog = {};
+      if (!TT.formatLog[vid]) {
+        TT.formatLog[vid] = 1;
+        report('formats', {
+          mode: mode,
+          max: max,
+          codecs: Object.keys(kept).join('+')
+        });
+      }
+    }
   }
 
   function stripAdSlots(node, depth) {
@@ -434,8 +496,10 @@
         TT.videoId = String(value.playerResponse.videoDetails.videoId);
       }
       if (TT.avc) {
-        forceAvc(value.streamingData);
-        if (value.playerResponse) forceAvc(value.playerResponse.streamingData);
+        filterFormats(value.streamingData, TT.avcMode);
+        if (value.playerResponse) {
+          filterFormats(value.playerResponse.streamingData, TT.avcMode);
+        }
       }
       stripAdSlots(value, 0);
     } catch (e) {}
@@ -575,6 +639,40 @@
   var tvForceExit = 0;
   var tvKeySeen = {};
 
+  // Which dismissible layer is on top right now: a menu opened from the HUD
+  // (settings, description, channel, comments), the HUD itself, or nothing.
+  function tvLayerNow() {
+    if (tvNestedVisible()) return 'menu';
+    if (tvHudVisible()) return 'hud';
+    return '';
+  }
+
+  // True when focus is on the player surface itself. Related-video tiles,
+  // comments and the rest of the watch page are "inner" areas: back should
+  // return to the player from there, not leave the video.
+  function tvPlayerFocused() {
+    var a = document.activeElement;
+    if (!a || a === document.body || a === document.documentElement) return false;
+    var tag = String(a.tagName || '').toLowerCase();
+    // `ytlr-watch-default` is the player's own focus stop, but it also wraps
+    // the related-video shelves in this shell, so match the element itself and
+    // the real player subtree only.
+    if (tag === 'video' || tag === 'ytlr-player' || tag === 'ytlr-watch-default') {
+      return true;
+    }
+    try {
+      return !!(a.closest && a.closest('ytlr-player'));
+    } catch (e) { return false; }
+  }
+
+  function tvInnerFocus() {
+    var a = document.activeElement;
+    if (!a || tvPlayerFocused()) return false;
+    try {
+      return !!(a.closest && a.closest('ytlr-watch-page'));
+    } catch (e) { return false; }
+  }
+
   function isWatchRoute() {
     return /#\/watch(?:\?|$)/.test(location.href) ||
       /[?&]v=[A-Za-z0-9_-]{11}/.test(location.hash);
@@ -614,6 +712,29 @@
     } catch (e) { return false; }
   }
 
+  // Menus that open from the player HUD (settings, description, channel,
+  // comments) are their own layer: back must close them, not the video.
+  function tvNestedVisible() {
+    var sel = '[role="dialog"],[role="menu"],[role="menuitem"],' +
+      'ytlr-menu-item,ytlr-sidesheet-item,' +
+      'ytlr-overlay-panel-header-renderer,' +
+      'ytlr-structured-description-content-renderer,' +
+      'ytlr-overlay-section-renderer';
+    try {
+      var els = document.querySelectorAll(sel);
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        var r = el.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) continue;
+        var cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' ||
+            +cs.opacity < 0.06) continue;
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
   // The shell's own back action is what knows how to restore the previous
   // screen; replay it as Escape.
   function replayBack() {
@@ -644,7 +765,7 @@
       } catch (e) {
         try { location.href = location.pathname + '?exit=1#/'; } catch (e2) {}
       }
-    }, 1200);
+    }, 1600);
   }
 
   function tvBack(e) {
@@ -652,22 +773,45 @@
     if (!isWatchRoute() || !isTvBackKey(e)) return;
     var code = (e.keyCode || e.which) || 0;
     var key = String(e.key || '').slice(0, 16);
-    // With the HUD open, back dismisses the HUD only. Replay that alone, so no
-    // exit and no reload happens yet; the next press leaves the video.
-    if (tvHudVisible() && !tvForceExit) {
+    // A menu/panel opened from the player, or the HUD itself, is the top layer.
+    // Back dismisses that layer only; the next press then leaves the video.
+    var layer = tvLayerNow();
+    if (!tvForceExit && layer) {
       try {
         e.preventDefault();
         e.stopPropagation();
         if (e.stopImmediatePropagation) e.stopImmediatePropagation();
       } catch (err) {}
-      report('tvback-hud', { code: code, key: key });
+      report(layer === 'menu' ? 'tvback-menu' : 'tvback-hud',
+        { code: code, key: key });
       tvKeySeen[code] = 1;
       tvBackBusy = 1;
-      setTimeout(function () { tvBackBusy = 0; }, 1500);
+      setTimeout(function () { tvBackBusy = 0; }, 1200);
       replayBack();
       setTimeout(function () {
-        if (tvHudVisible()) tvForceExit = 1;
-      }, 900);
+        // Only a layer that refused to close should force the next press to
+        // exit. Going from a menu back to the HUD is normal, not stuck.
+        tvForceExit = tvLayerNow() === layer ? 1 : 0;
+      }, 1000);
+      return;
+    }
+    // Related videos, comments and other watch-page sections are one level in
+    // from the player. Back returns to the player; only a press with the player
+    // focused leaves the video.
+    if (!tvForceExit && tvInnerFocus()) {
+      try {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+      } catch (err) {}
+      report('tvback-inner', { code: code, key: key });
+      tvKeySeen[code] = 1;
+      tvBackBusy = 1;
+      setTimeout(function () { tvBackBusy = 0; }, 1200);
+      replayBack();
+      setTimeout(function () {
+        tvForceExit = tvInnerFocus() ? 1 : 0;
+      }, 1000);
       return;
     }
     try {
@@ -711,7 +855,7 @@
         report('tvstale', { href: String(location.href).slice(0, 140) });
         try { location.hash = '#/'; } catch (e) {}
         try { location.reload(); } catch (e) {}
-      }, 800);
+      }, 2200);
     });
   }
 
@@ -878,7 +1022,12 @@
     }
   } catch (e) {}
 
-  var boot = { mode: TT.mode, avc: TT.avc, ua: TT.ua ? 'spoof' : 'native', relay: TT.mediaRelay };
+  var boot = {
+    mode: TT.mode,
+    avc: TT.avcMode,
+    ua: TT.ua ? 'spoof' : 'native',
+    relay: TT.mediaRelay
+  };
   var caps = probe();
   for (var cap in caps) {
     if (Object.prototype.hasOwnProperty.call(caps, cap)) boot[cap] = caps[cap];

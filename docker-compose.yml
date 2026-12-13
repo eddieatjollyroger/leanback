@@ -9,6 +9,7 @@ services:
     environment:
       - TZ=Atlantic/Azores
       - PORT=${LEANBACK_PORT:-8500}          # host port, because network_mode: host
+      # - FORCE_AVC=auto                      # auto (default) | 1 = H.264 only | 0 = no filter
       # - UPSTREAM_UA=Mozilla/5.0 ... Cobalt  # override the upstream user agent
       # - SPOOF_UA=0                          # keep the TV's native UA in the page
       # - REWRITE_SECURE_COOKIES=0            # drop __Secure- cookies instead of renaming

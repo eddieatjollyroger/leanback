@@ -49,16 +49,19 @@ intermittent "Something went wrong" and endless reconnects.
   made every icon render as an empty box).
 - The red `NO DEBUG ACCESS` watermark the shell draws at the bottom-left is
   hidden by the shim; it is a debug-service message, not a playback error.
-- Remote **Back** behaves like a TV app: with the player HUD open it dismisses
-  the HUD, and with the HUD closed it leaves the video. The shell treats back
-  as "show/hide the HUD" and never leaves, so the shim catches the TV back key
-  on the watch route and replays the shell's own back action. A reload of
-  `/tv#/` is used only if that fails to leave the watch view (some TV browsers
-  keep the old watch document painted after a history change), never on the
-  HUD-dismiss press. Back elsewhere is untouched.
+- Remote **Back** behaves like a TV app: menus opened from the player
+  (settings, description, channel, comments) close first, then the player HUD
+  dismisses, then the next press leaves the video. Related-video tiles and the
+  rest of the watch page are one level in: Back returns to the player instead of
+  leaving. The shell treats back as "show/hide the HUD" and never leaves, so the
+  shim catches the TV back key on the watch route and replays the shell's own
+  back action one layer at a time. A reload of `/tv#/` is used only if that fails
+  to dismiss a layer or leave the watch view (some TV browsers keep the old
+  watch document painted after a history change), never on a normal
+  layer-dismiss press. Back elsewhere is untouched.
 - `/tv#/watch?v=…` reaches the player: `player rewrite … status=OK`,
-  14 adaptive formats, `tv playing`, and `ump POST 200
-  application/vnd.yt-ump` responses.
+  the adaptive list (up to 2160p when the browser reports VP9/AV1), `tv playing`,
+  and `ump POST 200 application/vnd.yt-ump` responses.
 - Pausing for 150 s and resuming does not trigger an upstream timeout.
 - `/watch?v=…` (web UI) loads the real web player with `playabilityStatus=OK`
   and 34 adaptive formats.
@@ -181,8 +184,10 @@ docker compose logs -f leanback-proxy
 
 Events to look for:
 
-- `tv boot` — shim loaded; includes `mode`, `relay`, `secure`, `eme`, codec
-  support
+- `tv boot` — shim loaded; includes `mode`, `avc` policy, `relay`, `secure`,
+  `eme`, and `h264`/`vp9`/`av1` support
+- `tv formats` — first player response for a video after codec filtering:
+  `mode`, the highest height kept (`max`) and the codec families kept
 - `tv video` / `tv playing` — player found and started
 - `tv waiting` / `tv stalled` — buffering; includes current height
 - `tv videoerror` — media element error
@@ -196,7 +201,11 @@ Events to look for:
 - `tv rejection` / `xhrerror` / `fetcherr` — something the shim could not route
 - `tv tvback` — the remote's back key left a playing video, with its
   `code`/`key`; this is how to confirm which code the TV sends
-- `tv tvback-hud` — back only dismissed the player HUD (the next press exits)
+- `tv tvback-menu` — back closed a panel opened from the player (settings,
+  description, channel); the video kept playing
+- `tv tvback-hud` — back dismissed the player HUD only (the next press exits)
+- `tv tvback-inner` — back moved focus from the related-video shelves or the
+  watch-page chrome back to the player (the next press exits)
 - `tv tvkey` — a non-arrow, non-back key was seen once (diagnostic)
 - `tv tvpop` / `tv tvstale` — a history change, and a watch view that stayed on
   screen after the URL changed (the shim then reloads the app at `#/`)
@@ -253,7 +262,7 @@ self-signed certificate will not work.
 | `UPSTREAM_UA` | empty | Force an upstream user agent (implies `SPOOF_UA`) |
 | `SPOOF_UA` | `0` | `1` also overrides `navigator.userAgent` in the page |
 | `TV_UA` | SHIELD Android TV UA | Upstream UA for requests that belong to `/tv` (set empty to send the device UA) |
-| `FORCE_AVC` | `1` | Filter formats to H.264 where the response exposes choices |
+| `FORCE_AVC` | `auto` | Codec policy: `auto` keeps codecs the browser reports, `1`/`force` keeps H.264 only (max 1080p), `0`/`off` leaves formats untouched |
 | `PUBLIC_ORIGIN` | empty | Public HTTPS origin, for cookie security |
 | `REWRITE_SECURE_COOKIES` | `1` | Rename `__Secure-`/`__Host-` cookies over HTTP |
 | `TLS_KEY` / `TLS_CERT` | empty | Serve HTTPS directly |
@@ -280,9 +289,14 @@ self-signed certificate will not work.
   flow jumps to `accounts.google.com`, the TV leaves the proxy; use HTTPS.
 - **DRM.** Free videos may play over HTTP; rented/DRM titles need a secure
   context and Widevine.
-- **Codecs.** Both UIs negotiate formats inside UMP. The AVC filter only
-  affects responses that expose codec choices, so treat `tt_avc` as best-effort
-  and watch the reported height in `tv playing`.
+- **Codecs and 1440p/2160p.** YouTube only serves above 1080p as VP9 or
+  AV1; there is no H.264 4K for normal videos. The default `auto` policy keeps
+  those formats when the browser reports support, so a 4K panel can expose
+  1440p/2160p. `FORCE_AVC=1` (or `?tt_avc=1`) restores the old H.264-only list
+  and caps playback at 1080p. `?tt_avc=0` disables filtering completely. Check
+  `tv boot` for `vp9`/`av1` and `tv formats` for the kept `max`; if the browser
+  reports those codecs as unsupported, the TV itself is the limit. The shell's
+  720p autoplay/up-next cap is lifted in `/tv`.
 - **Content check.** The `/tv` playback patch assumes the player request is
   plain JSON without `content-encoding`. If YouTube changes that, the TV shows
   its own confirmation screen; pressing OK there still plays.
@@ -305,3 +319,10 @@ self-signed certificate will not work.
    stream (not removable here).
 6. If SponsorBlock fires, look for `tv sponsor-skip`. Disable it if it ever
    stalls playback.
+7. Open Settings → Quality. If `tv boot` reports `vp9`/`av1` and `tv formats`
+   reports `max:2160`, 1440p/2160p should be listed. If playback stalls on a
+   high format, set `FORCE_AVC=1` in `docker-compose.yml` and rebuild; that
+   returns to the H.264-only list (max 1080p).
+8. Press Back with the HUD up, with a settings/description panel open, and with
+   focus on a related video: it should dismiss one layer at a time and only
+   leave the video from the player itself.

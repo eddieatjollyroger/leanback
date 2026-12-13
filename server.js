@@ -43,10 +43,19 @@ const SPOOF_UA_VALUE = process.env.UPSTREAM_UA ||
   '(unlike Gecko) v8/8.8.278.17-jit gles Starboard/15, ' +
   'Sony_ATV_sdm845_13140765/52.1.C.0.268 (KDDI, SOV38) ' +
   'com.google.android.youtube.tv/5.30.301';
-// Keep only H.264 video when the player response exposes codec choices. VIDAA
-// decodes H.264 reliably; VP9/AV1 are the usual cause of a black frame or a
-// stalled buffer. Disable with FORCE_AVC=0 or ?tt_avc=0.
-const FORCE_AVC = process.env.FORCE_AVC !== '0';
+// Adaptive-video codec policy for the player response:
+//   auto  (default) keep every codec the browser says it can play; on a 4K
+//         panel this keeps VP9/AV1, so 1440p/2160p stay available
+//   force keep H.264 only (the old behavior; reliable but caps at 1080p)
+//   off   do not touch the format list at all
+// FORCE_AVC accepts 1/force, 0/off or auto. The TV can override per page with
+// ?tt_avc=1, ?tt_avc=0 or ?tt_avc=auto.
+const AVC_MODE = (() => {
+  const v = String(process.env.FORCE_AVC || '').trim().toLowerCase();
+  if (v === '1' || v === 'force' || v === 'true') return 'force';
+  if (v === '0' || v === 'off' || v === 'false') return 'off';
+  return 'auto';
+})();
 const DEFAULT_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const INJECT_FILE = path.join(__dirname, 'public', 'inject.js');
@@ -380,7 +389,7 @@ function rewriteInlinePlayer(html) {
   return { html: out, removed };
 }
 
-function rewriteHtml(html, avc, mode) {
+function rewriteHtml(html, avcMode, mode) {
   const inline = rewriteInlinePlayer(html);
   if (inline.removed) {
     log('inline rewrite', 'ads=' + inline.removed);
@@ -402,13 +411,20 @@ function rewriteHtml(html, avc, mode) {
       /(?:https?:)?\/\/([a-z0-9.-]*gstatic\.com)\//gi,
       GV_PREFIX + '$1/'
     );
+    // The TV shell ships with autoplay/up-next capped at 720p. Lift that so a
+    // 4K panel is not held back after the first video. The config is embedded
+    // as a JS string, where "=" may be written as the escape \u003d.
+    html = html.replace(
+      /(html5_autonav_quality_cap)(=|\\u003d)(\d+)/g,
+      function (m, key, sep) { return key + sep + '0'; }
+    );
   }
   const boot = '<link rel="manifest" href="/__tt/manifest.webmanifest">' +
     '<meta name="theme-color" content="#0f0f0f">' +
     '<script>window.__TT_PROXY__=true;window.__TT_MODE__=' + JSON.stringify(mode || 'web') +
     ';window.__TT_MEDIA_RELAY__=true;' +
     'window.__TT_UA__=' + JSON.stringify(SPOOF_UA ? SPOOF_UA_VALUE : '') + ';' +
-    'window.__TT_AVC__=' + (avc ? 'true' : 'false') + ';</script>' +
+    'window.__TT_AVC__=' + JSON.stringify(avcMode) + ';</script>' +
     '<script src="/__tt/inject.js"></script>';
   const head = html.search(/<head[^>]*>/i);
   if (head >= 0) {
@@ -830,8 +846,10 @@ function onUpstream(req, res, up, url) {
       res.end(buf);
       return;
     }
-    const avcParam = url.searchParams.get('tt_avc');
-    const avc = avcParam === '1' ? true : (avcParam === '0' ? false : FORCE_AVC);
+    const avcParam = String(url.searchParams.get('tt_avc') || '').toLowerCase();
+    const avcMode = avcParam === '1' || avcParam === 'force' ? 'force'
+      : avcParam === '0' || avcParam === 'off' ? 'off'
+        : avcParam === 'auto' ? 'auto' : AVC_MODE;
     if (!buf.length || html.indexOf('<head') < 0) {
       // A 200 HTML response that is not the TV shell (an error page, an empty
       // beacon) is not ours to rewrite.
@@ -843,7 +861,7 @@ function onUpstream(req, res, up, url) {
       return;
     }
     const mode = /^\/tv(?:$|\/)/.test(url.pathname) ? 'tv' : 'web';
-    const body = Buffer.from(rewriteHtml(html, avc, mode));
+    const body = Buffer.from(rewriteHtml(html, avcMode, mode));
     const headers = cleanHeaders(up.headers);
     delete headers['content-encoding'];
     headers['cache-control'] = 'no-store';
