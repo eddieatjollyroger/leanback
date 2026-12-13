@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Install YouTube TV tile</title>
+<style>
+  body{background:#101010;color:#eee;font:18px/1.4 Roboto,Arial,sans-serif;margin:0;padding:24px}
+  h1{font-size:26px;margin:0 0 6px}
+  p{max-width:760px;color:#bbb}
+  code{color:#fff}
+  .row{display:flex;gap:12px;flex-wrap:wrap;margin:20px 0}
+  button{font:600 18px Roboto,Arial,sans-serif;padding:14px 20px;border:0;border-radius:8px;background:#e62117;color:#fff;cursor:pointer}
+  button.alt{background:#333;border:1px solid #555}
+  #out{white-space:pre-wrap;background:#000;border:1px solid #333;border-radius:8px;padding:14px;min-height:140px;max-width:900px;font:14px/1.45 Menlo,monospace}
+  .ok{color:#6f6}.bad{color:#f66}.warn{color:#fd6}
+  small{color:#888}
+</style>
+</head>
+<body>
+<h1>Install YouTube TV tile</h1>
+<p>Adds one Home tile for this proxy's Leanback UI at <code id="url"></code>.
+Option 1 registers that URL directly. Option 2 additionally writes a small
+local launcher file. Both keep a backup of AppInfo first and touch nothing
+else.</p>
+<div class="row">
+  <button id="install">1 INSTALL TILE</button>
+  <button id="local" class="alt">2 LOCAL LAUNCHER</button>
+  <button id="check" class="alt">3 CHECK</button>
+  <button id="remove" class="alt">4 REMOVE TILE</button>
+</div>
+<pre id="out">READY</pre>
+<small>This page must be opened on the TV. Keep it open until it prints DONE.
+Restart the TV (or the Home launcher) if the new tile does not appear.</small>
+<script>
+var APPINFO = 'websdk/Appinfo.json';
+var BAK = 'websdk/Appinfo.json.youtubebak-local';
+var FILE = 'emanual/Local_ebook/youtube-tv.html';
+var APP_ID = 'youtube-leanback0001';
+var ORIGIN = location.origin && /^https?:/.test(location.origin)
+  ? location.origin : 'http://192.168.1.69:8500';
+var PROXY_URL = ORIGIN + '/tv';
+var TILE_URL = 'file:///APPS/emanual/Local_ebook/youtube-tv.html';
+var ICON = 'https://www.gstatic.com/youtube/img/branding/favicon/favicon_144x144.png';
+var STUB = '<!doctype html><meta charset="utf-8"><title>YouTube TV</title>' +
+  '<style>html,body{height:100%;margin:0;background:#0f0f0f;color:#eee;' +
+  'font:22px Roboto,Arial,sans-serif;display:flex;align-items:center;' +
+  'justify-content:center}a{color:#e62117}</style>' +
+  '<p>Opening YouTube...<br><a href="' + PROXY_URL + '">Continue</a></p>' +
+  '<script>location.replace("' + PROXY_URL + '?src=tile");<\/script>';
+
+document.getElementById('url').textContent = PROXY_URL;
+
+function out(s, cls) {
+  var d = document.createElement('div');
+  if (cls) d.className = cls;
+  d.textContent = s;
+  document.getElementById('out').appendChild(d);
+}
+function clear() { document.getElementById('out').textContent = ''; }
+function ok(s) { out('OK ' + s, 'ok'); }
+function bad(s) { out('FAIL ' + s, 'bad'); }
+function warn(s) { out('NOTE ' + s, 'warn'); }
+function call(api, params) {
+  if (typeof HiUtils_createRequest !== 'function') {
+    throw new Error('HIUTILS MISSING (open this page on the TV)');
+  }
+  return HiUtils_createRequest(api, params);
+}
+function isOk(r) { return !!(r && r.ret); }
+function body(r) { return (r && typeof r.msg === 'string') ? r.msg : null; }
+function read(path) {
+  var r = call('fileRead', { path: path, mode: 6 });
+  if (!isOk(r)) throw new Error('READ ' + path + ' ' + JSON.stringify(r).slice(0, 200));
+  var t = body(r);
+  if (t === null) throw new Error('NO BODY ' + path);
+  return t;
+}
+function readSoft(path) {
+  try { return read(path); } catch (e) { return null; }
+}
+function write(path, text) {
+  var r = call('fileWrite', { path: path, mode: 6, writedata: text });
+  if (!isOk(r)) throw new Error('WRITE ' + path + ' ' + JSON.stringify(r).slice(0, 200));
+}
+function parseAppinfo(text) {
+  var d = JSON.parse(text);
+  if (Array.isArray(d)) d = { AppInfo: d };
+  if (!d.AppInfo || !Array.isArray(d.AppInfo)) d.AppInfo = [];
+  return d;
+}
+function readAppinfo() { return parseAppinfo(read(APPINFO)); }
+function writeAppinfo(data) { write(APPINFO, JSON.stringify(data)); }
+function isOurs(a) {
+  if (!a) return false;
+  if (a.Id === APP_ID || a.AppId === APP_ID) return true;
+  var u = String(a.URL || '') + ' ' + String(a.StartCommand || '');
+  return u.indexOf('youtube-tv.html') >= 0 || u.indexOf('leanback') >= 0;
+}
+function entry(url, name) {
+  return {
+    Id: APP_ID,
+    Thumb: ICON,
+    Icon_96: ICON,
+    Image: ICON,
+    URL: url,
+    AppName: name,
+    Title: name,
+    configUrl: '',
+    configUrlDownload: 0,
+    mediaId: APP_ID,
+    IconURL: ICON,
+    StartCommand: url,
+    InstallTime: '2026-12-13',
+    RunTimes: 0,
+    StoreType: 'hisense',
+    PreInstall: false
+  };
+}
+function backup(data) {
+  if (readSoft(BAK) === null) {
+    write(BAK, JSON.stringify(data));
+    ok('BACKUP ' + BAK);
+  } else {
+    ok('BACKUP EXISTS');
+  }
+}
+function addTile(url, name) {
+  var data = readAppinfo();
+  ok('COUNT BEFORE ' + data.AppInfo.length);
+  backup(data);
+  data.AppInfo = data.AppInfo.filter(function (a) { return !isOurs(a); });
+  data.AppInfo.push(entry(url, name));
+  writeAppinfo(data);
+  ok('TILE ADDED ' + name + ' ' + url);
+  ok('COUNT AFTER ' + data.AppInfo.length);
+  ok('DONE');
+}
+function installStub() {
+  clear();
+  try {
+    write(FILE, STUB);
+    ok('WROTE ' + FILE + ' (' + STUB.length + ' bytes)');
+    addTile(TILE_URL, 'YouTube TV');
+  } catch (e) { bad(String(e.message || e)); }
+}
+function installDirect() {
+  clear();
+  try {
+    addTile(PROXY_URL, 'YouTube TV');
+  } catch (e) { bad(String(e.message || e)); }
+}
+function check() {
+  clear();
+  try {
+    var stub = readSoft(FILE);
+    ok('STUB ' + (stub === null ? 'missing' : 'present ' + stub.length + ' bytes'));
+    var data = readAppinfo();
+    var mine = data.AppInfo.filter(isOurs);
+    ok('ENTRIES ' + data.AppInfo.length + ', ours ' + mine.length);
+    for (var i = 0; i < mine.length; i++) {
+      ok('URL ' + String(mine[i].URL || ''));
+    }
+    ok('DONE');
+  } catch (e) { bad(String(e.message || e)); }
+}
+function removeTile() {
+  clear();
+  try {
+    var data = readAppinfo();
+    var before = data.AppInfo.length;
+    data.AppInfo = data.AppInfo.filter(function (a) { return !isOurs(a); });
+    writeAppinfo(data);
+    ok('TILE REMOVED ' + before + ' TO ' + data.AppInfo.length);
+    ok('DONE');
+  } catch (e) { bad(String(e.message || e)); }
+}
+// Option 1 registers the proxy URL directly (no files written on the TV other
+// than the shared AppInfo entry). Option 2 is the local-launcher fallback.
+document.getElementById('install').onclick = installDirect;
+document.getElementById('local').onclick = installStub;
+document.getElementById('check').onclick = check;
+document.getElementById('remove').onclick = removeTile;
+</script>
+</body>
+</html>

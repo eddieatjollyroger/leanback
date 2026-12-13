@@ -43,6 +43,12 @@ intermittent "Something went wrong" and endless reconnects.
 ## What works (verified locally)
 
 - `/tv` boots the Leanback app (`YouTube na TV`, ~230 KB) with `mode:"tv"`.
+- Leanback fonts and icon fonts load through the relay: the shell's CSS uses
+  protocol-relative `//www.gstatic.com/...` URLs, which are rewritten so they do
+  not fall back to `http://` (gstatic's http endpoint has no CORS header, which
+  made every icon render as an empty box).
+- The red `NO DEBUG ACCESS` watermark the shell draws at the bottom-left is
+  hidden by the shim; it is a debug-service message, not a playback error.
 - `/tv#/watch?v=…` reaches the player: `player rewrite … status=OK`,
   14 adaptive formats, `tv playing`, and `ump POST 200
   application/vnd.yt-ump` responses.
@@ -60,14 +66,39 @@ intermittent "Something went wrong" and endless reconnects.
 ## URLs
 
 ```text
-http://192.168.1.69:8500/tv            # Leanback UI (Home-tile target)
-http://192.168.1.69:8500/              # web YouTube fallback (proxied)
-http://192.168.1.69:8500/__tt/health   # health check
+http://192.168.1.69:8500/tv                  # Leanback UI (Home-tile target)
+http://192.168.1.69:8500/                    # web YouTube fallback (proxied)
+http://192.168.1.69:8500/__tt/health         # health check
+http://192.168.1.69:8500/__tt/tile-install.html  # Home-tile installer
 ```
 
 The existing VIDAA Home tile may keep pointing at `/tv`. No TV-side reinstall is
 needed when this server changes: the page and shim are fetched from the Pi on
 every launch (`cache-control: no-store`).
+
+## Add a Home tile
+
+The installer is part of this proxy (`public/tile-install.html`), so nothing
+else on the Pi is used. It adds one `websdk/Appinfo.json` entry and backs that
+file up first.
+
+Open this on the TV:
+
+```text
+http://192.168.1.69:8500/__tt/tile-install.html
+```
+
+- `1 INSTALL TILE` registers `http://192.168.1.69:8500/tv` directly. No extra
+  file is written on the TV.
+- `2 LOCAL LAUNCHER` writes `file:///APPS/emanual/Local_ebook/youtube-tv.html`
+  (a small redirect stub) and registers that instead, as a fallback.
+- `3 CHECK` prints the stub and the matching entries.
+- `4 REMOVE TILE` removes only this tile.
+- AppInfo backup: `websdk/Appinfo.json.youtubebak-local`.
+
+The icon is an HTTPS gstatic PNG, so the launcher never needs a local image.
+If the tile does not show up, restart the TV or the Home launcher.
+
 
 ## Run locally first (Mac)
 

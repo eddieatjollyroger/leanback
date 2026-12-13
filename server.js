@@ -51,6 +51,7 @@ const DEFAULT_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const INJECT_FILE = path.join(__dirname, 'public', 'inject.js');
 const MANIFEST_FILE = path.join(__dirname, 'public', 'manifest.webmanifest');
+const TILE_INSTALL_FILE = path.join(__dirname, 'public', 'tile-install.html');
 const PID_FILE = process.env.PID_FILE || '';
 const HTML_LIMIT = 16 * 1024 * 1024;
 const CSS_LIMIT = 8 * 1024 * 1024;
@@ -392,6 +393,16 @@ function rewriteHtml(html, avc, mode) {
     ''
   );
   html = html.replace(/<base\b[^>]*>/gi, '');
+  // Protocol-relative gstatic URLs (icons, images in the shell) would resolve
+  // to plain http on this LAN origin and some of them are CORS-checked. Send
+  // them through the same-origin relay. Scoped to the TV shell: the web page
+  // has hundreds of absolute gstatic URLs and works as-is.
+  if (mode === 'tv') {
+    html = html.replace(
+      /(?:https?:)?\/\/([a-z0-9.-]*gstatic\.com)\//gi,
+      GV_PREFIX + '$1/'
+    );
+  }
   const boot = '<link rel="manifest" href="/__tt/manifest.webmanifest">' +
     '<meta name="theme-color" content="#0f0f0f">' +
     '<script>window.__TT_PROXY__=true;window.__TT_MODE__=' + JSON.stringify(mode || 'web') +
@@ -588,7 +599,10 @@ function onUpstream(req, res, up, url) {
   }
 
   // Fonts in YouTube's CSS point at www.gstatic.com, and a browser enforces
-  // CORS on them. Rewrite those URLs to the same-origin relay.
+  // CORS on them. The URLs are protocol-relative ("//www.gstatic.com/..."),
+  // which on our HTTP origin resolves to http:// and gstatic's http endpoint
+  // sends no Access-Control-Allow-Origin, so every font fails. Rewrite both
+  // the protocol-relative and absolute forms to the same-origin relay.
   if (isCss && status === 200 && req.method === 'GET' && !isGv) {
     collect(up, CSS_LIMIT, (err, buf) => {
       if (err) {
@@ -606,7 +620,7 @@ function onUpstream(req, res, up, url) {
         return;
       }
       css = css.replace(
-        /https?:\/\/([a-z0-9.-]*gstatic\.com)\//gi,
+        /(?:https?:)?\/\/([a-z0-9.-]*(?:gstatic|ggpht|ytimg)\.com)\//gi,
         GV_PREFIX + '$1/'
       );
       const body = Buffer.from(css);
@@ -874,6 +888,24 @@ function serveManifest(res) {
   });
 }
 
+// Standalone Home-tile installer. It is served from this proxy so nothing in
+// the Moonlight bundle or web root is involved. Open it on the TV:
+//   http://<pi-lan-ip>:8500/__tt/tile-install.html
+function serveTileInstall(res) {
+  fs.readFile(TILE_INSTALL_FILE, (err, buf) => {
+    if (err) {
+      log('tile install read error', String(err.message || err));
+      return text(res, 500, 'installer missing\n');
+    }
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-length': buf.length,
+    });
+    res.end(buf);
+  });
+}
+
 function readJsonBody(req, limit, cb) {
   const chunks = [];
   let size = 0;
@@ -995,6 +1027,8 @@ function handle(req, res) {
   }
   if (url.pathname === '/__tt/inject.js') return serveInject(req, res);
   if (url.pathname === '/__tt/manifest.webmanifest') return serveManifest(res);
+  if (url.pathname === '/__tt/tile-install.html' ||
+      url.pathname === '/__tt/tile-install') return serveTileInstall(res);
   if (url.pathname.startsWith(GV_PREFIX)) return proxyGv(req, res, url);
   if (url.pathname === '/__tt/sb') return sponsorBlock(url, res);
   if (url.pathname === '/__tt/log') {

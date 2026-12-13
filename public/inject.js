@@ -549,6 +549,21 @@
     } catch (e) {}
   }
 
+  // The Leanback shell draws a red diagnostic watermark at the bottom-left
+  // ("NO DEBUG ACCESS ... Cookie storage: NEW ...") when its debug service is
+  // unreachable. It is not an error the viewer can act on.
+  function hideTvChrome() {
+    if (TT.mode !== 'tv') return;
+    try {
+      if (document.getElementById('__tt_tvcss')) return;
+      var st = document.createElement('style');
+      st.id = '__tt_tvcss';
+      st.textContent = 'yt-debug-watermark,.yt-debug-watermark' +
+        '{display:none!important;visibility:hidden!important}';
+      (document.head || document.documentElement).appendChild(st);
+    } catch (e) {}
+  }
+
   function skipDomAd() {
     try {
       var player = document.querySelector('.html5-video-player');
@@ -693,6 +708,7 @@
 
   setInterval(function () {
     injectAdCss();
+    hideTvChrome();
     watchVideo();
     loadSponsorSegments();
     skipSponsor();
@@ -704,8 +720,10 @@
   try {
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', injectAdCss, { once: true });
+      document.addEventListener('DOMContentLoaded', hideTvChrome, { once: true });
     } else {
       injectAdCss();
+      hideTvChrome();
     }
   } catch (e) {}
 
