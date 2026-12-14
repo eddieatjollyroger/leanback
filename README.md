@@ -242,16 +242,24 @@ stored on the proxy or on the TV itself, so there is no local list to lose.
 
 If history does not update:
 
-1. `docker logs leanback-proxy | grep ' tv acct '` — `login:true` is required.
-   With `login:false` the TV app is signed out (common on a plain-HTTP origin);
-   history and resume cannot be written until it has a session, so use the TV
-   code sign-in or the HTTPS origin described below.
-2. `docker logs leanback-proxy | grep ' stats '` — watch a video for a minute
+1. Open `http://192.168.1.69:8500/__tt/diag` after playing a video for a
+   minute. It reports the shell's login state (`acct.login`), the last watch-time
+   beacons (`auth`, `docid`, `st`/`et`), and a plain-language verdict.
+2. Sign in **inside this proxy's `/tv` app**, not in the TV's native YouTube
+   app: they are different clients with different sessions. The proxy's sign-in
+   screen shows a short activation code; open `yt.be/activate` on a phone or PC
+   already signed into the account, enter the code, then reload `/tv`.
+3. `docker logs leanback-proxy | grep ' tv acct '` — `login:true` is required.
+   With `login:false` the TV app is signed out; history and resume cannot be
+   written until it has a session. If the activation does not stick, it is the
+   plain-HTTP origin dropping Google's `__Secure-` cookies — use the TV code
+   flow again or the HTTPS origin described below.
+4. `docker logs leanback-proxy | grep ' stats '` — watch a video for a minute
    and confirm `auth=yes` and `et` growing. `auth=no` means the beacons are
    anonymous even though the shell shows an account.
-3. Check the account itself: YouTube → Settings → History must not be paused,
+5. Check the account itself: YouTube → Settings → History must not be paused,
    and the videos must still be available in the region.
-4. The TV shell caches its shelves, so a new entry can take a reload of `/tv`
+6. The TV shell caches its shelves, so a new entry can take a reload of `/tv`
    (or another device) to appear in the History row.
 
 ## HTTPS (needed for sign-in and DRM)

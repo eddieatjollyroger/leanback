@@ -464,6 +464,9 @@ function canonicalStatsUrl(value) {
   }
 }
 const statsSeen = new Map();
+// Small in-memory summary so the whole diagnosis can be read from a browser at
+// /__tt/diag instead of digging through the container log.
+const diagState = { boot: null, acct: null, stats: [] };
 function statsProbe(req, url) {
   try {
     const q = url.searchParams;
@@ -490,9 +493,20 @@ function statsProbe(req, url) {
     // renamed by rewriteSetCookie on an HTTP origin.
     const auth = /(?:^|;\s*)(?:TT_Secure-|__Secure-|TT_Host-|__Host-)?(?:[13]P)?(?:SID|SAPISID|APISID|SSID|HSID)=/i
       .test(cookie);
-    log('stats', url.pathname, 'docid=' + (q.get('docid') || '-'),
-      'cpn=' + (cpn || '-'), 'st=' + (q.get('st') || '-'),
-      'et=' + (q.get('et') || '-'), 'auth=' + (auth ? 'yes' : 'no'));
+    const entry = {
+      at: new Date().toISOString(),
+      path: url.pathname,
+      docid: q.get('docid') || '',
+      cpn: cpn,
+      st: q.get('st') || '',
+      et: q.get('et') || '',
+      auth: auth ? 'yes' : 'no',
+    };
+    diagState.stats.unshift(entry);
+    if (diagState.stats.length > 16) diagState.stats.pop();
+    log('stats', url.pathname, 'docid=' + (entry.docid || '-'),
+      'cpn=' + (cpn || '-'), 'st=' + (entry.st || '-'),
+      'et=' + (entry.et || '-'), 'auth=' + (auth ? 'yes' : 'no'));
   } catch (e) {}
 }
 
@@ -1065,6 +1079,18 @@ function tvLog(req, res) {
     const rest = { ...data };
     delete rest.event;
     delete rest.href;
+    if (event === 'acct') {
+      diagState.acct = {
+        at: new Date().toISOString(),
+        login: data.login === true,
+        session: data.session,
+      };
+    } else if (event === 'boot') {
+      diagState.boot = {
+        at: new Date().toISOString(),
+        v: data.v, mode: data.mode, avc: data.avc,
+      };
+    }
     log('tv', event, id, href, JSON.stringify(rest).slice(0, 400));
     json(res, 200, { ok: true });
   });
@@ -1157,6 +1183,32 @@ function handle(req, res) {
   if (url.pathname === '/__tt/log') {
     if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
     return tvLog(req, res);
+  }
+  if (url.pathname === '/__tt/diag') {
+    const a = diagState.acct;
+    const s = diagState.stats;
+    let verdict = 'No report from the TV yet: open /tv on the TV first.';
+    if (a && a.login === false) {
+      verdict = 'The TV shell is signed out. YouTube cannot write history or ' +
+        'resume points for a signed-out client; sign in (TV code or HTTPS).';
+    } else if (a && !s.length) {
+      verdict = 'Signed in but no watch-time beacon has arrived yet. Play a ' +
+        'video for at least 10 seconds, then reload this page.';
+    } else if (a && s.length && s[0].auth !== 'yes') {
+      verdict = 'Signed in, but the watch-time beacons carry no account ' +
+        'cookie. Check the cookie rewrite / HTTPS origin.';
+    } else if (a) {
+      verdict = 'Signed in and the beacons carry an account cookie. If ' +
+        'history is still empty, check the account history setting and reload ' +
+        '/tv; the TV shelves are cached.';
+    }
+    return json(res, 200, {
+      now: new Date().toISOString(),
+      boot: diagState.boot,
+      acct: a,
+      stats: s,
+      verdict: verdict,
+    });
   }
   if (url.pathname.startsWith('/__tt/')) return json(res, 404, { error: 'not found' });
 
