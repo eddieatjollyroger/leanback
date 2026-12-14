@@ -466,7 +466,7 @@ function canonicalStatsUrl(value) {
 const statsSeen = new Map();
 // Small in-memory summary so the whole diagnosis can be read from a browser at
 // /__tt/diag instead of digging through the container log.
-const diagState = { boot: null, acct: null, stats: [] };
+const diagState = { boot: null, acct: null, stats: [], auth: null };
 function statsProbe(req, url) {
   try {
     const q = url.searchParams;
@@ -493,6 +493,9 @@ function statsProbe(req, url) {
     // renamed by rewriteSetCookie on an HTTP origin.
     const auth = /(?:^|;\s*)(?:TT_Secure-|__Secure-|TT_Host-|__Host-)?(?:[13]P)?(?:SID|SAPISID|APISID|SSID|HSID)=/i
       .test(cookie);
+    const cookieNames = cookie
+      ? cookie.split(/;\s*/).map((p) => p.split('=')[0]).filter(Boolean).slice(0, 30)
+      : [];
     const entry = {
       at: new Date().toISOString(),
       path: url.pathname,
@@ -501,6 +504,8 @@ function statsProbe(req, url) {
       st: q.get('st') || '',
       et: q.get('et') || '',
       auth: auth ? 'yes' : 'no',
+      cookies: cookieNames.length,
+      cookieNames: cookieNames,
     };
     diagState.stats.unshift(entry);
     if (diagState.stats.length > 16) diagState.stats.pop();
@@ -974,6 +979,22 @@ function onUpstream(req, res, up, url) {
       res.end(buf);
       return;
     }
+    try {
+      const pick = (key) => {
+        const m = html.match(new RegExp('"' + key + '"\\s*:\\s*(true|false|[0-9]+|"[^"]{0,120}")'));
+        return m ? m[1] : null;
+      };
+      if (html.indexOf('LOGGED_IN') >= 0 || html.indexOf('SESSION_INDEX') >= 0) {
+        diagState.auth = {
+          at: new Date().toISOString(),
+          path: url.pathname,
+          LOGGED_IN: pick('LOGGED_IN'),
+          SESSION_INDEX: pick('SESSION_INDEX'),
+          DELEGATED_SESSION_ID: pick('DELEGATED_SESSION_ID') ? 'set' : null,
+          PAGE_CL: pick('PAGE_CL') ? 'set' : null,
+        };
+      }
+    } catch (e) {}
     const mode = /^\/tv(?:$|\/)/.test(url.pathname) ? 'tv' : 'web';
     const body = Buffer.from(rewriteHtml(html, avcMode, mode));
     const headers = cleanHeaders(up.headers);
@@ -1206,6 +1227,7 @@ function handle(req, res) {
       now: new Date().toISOString(),
       boot: diagState.boot,
       acct: a,
+      auth: diagState.auth,
       stats: s,
       verdict: verdict,
     });
