@@ -1093,9 +1093,16 @@
   (function reportAccount() {
     try {
       if (window.ytcfg && typeof window.ytcfg.get === 'function') {
+        var sess = window.ytcfg.get('SESSION_INDEX');
+        var login = window.ytcfg.get('LOGGED_IN');
+        var dsi = window.ytcfg.get('DELEGATED_SESSION_ID');
+        var pageCl = window.ytcfg.get('PAGE_CL');
         report('acct', {
-          login: !!window.ytcfg.get('LOGGED_IN'),
-          session: window.ytcfg.get('SESSION_INDEX')
+          login: login === true || login === 'true' || login === 1,
+          loginRaw: login === undefined ? 'undefined' : JSON.stringify(login).slice(0, 20),
+          session: sess === undefined ? null : sess,
+          delegated: dsi ? 'yes' : 'no',
+          pageCl: pageCl ? 1 : 0
         });
         return;
       }
