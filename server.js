@@ -446,6 +446,106 @@ function proxy(req, res, url) {
   forward(req, res, upstreamTarget(url), url);
 }
 
+// Watch history is recorded by the player's stats beacons, not by the ad or
+// playback DOM. That only works for a signed-in account, and the account lives
+// in the cookies this proxy forwards. Log one compact line per ping so a
+// missing history row can be traced to "signed out" versus "ping never sent".
+// The beacons also carry the page URL as euri/referrer; a LAN address there is
+// meaningless to YouTube, so restore the canonical shell URL it expects.
+function canonicalStatsUrl(value) {
+  if (!value) return value;
+  try {
+    const u = new URL(value, 'http://local');
+    if (!/^https?:$/.test(u.protocol)) return value;
+    if (/(?:^|\.)youtube\.com$/i.test(u.hostname)) return value;
+    return 'https://www.youtube.com' + (u.pathname || '/') + u.hash;
+  } catch (e) {
+    return value;
+  }
+}
+const statsSeen = new Map();
+function statsProbe(req, url) {
+  try {
+    const q = url.searchParams;
+    for (const key of ['euri', 'referrer']) {
+      const value = q.get(key);
+      if (value) q.set(key, canonicalStatsUrl(value));
+    }
+    if (!/^\/api\/stats\/(?:playback|watchtime)$/.test(url.pathname)) return;
+    const cpn = q.get('cpn') || '';
+    const et = Number(q.get('et') || 0);
+    // One line per video, then one per watched minute: enough to prove the
+    // beacon works without filling the log during a two-hour film.
+    const seen = statsSeen.get(cpn);
+    if (seen) {
+      if (seen.n >= 2 && et < seen.next) return;
+      seen.n += 1;
+      seen.next = Math.floor(et / 60) * 60 + 60;
+    } else {
+      if (statsSeen.size > 300) statsSeen.clear();
+      statsSeen.set(cpn, { n: 1, next: Math.floor(et / 60) * 60 + 60 });
+    }
+    const cookie = String(req.headers.cookie || '');
+    // Any of Google's account cookies counts; the names arrive either as-is or
+    // renamed by rewriteSetCookie on an HTTP origin.
+    const auth = /(?:^|;\s*)(?:TT_Secure-|__Secure-|TT_Host-|__Host-)?(?:[13]P)?(?:SID|SAPISID|APISID|SSID|HSID)=/i
+      .test(cookie);
+    log('stats', url.pathname, 'docid=' + (q.get('docid') || '-'),
+      'cpn=' + (cpn || '-'), 'st=' + (q.get('st') || '-'),
+      'et=' + (q.get('et') || '-'), 'auth=' + (auth ? 'yes' : 'no'));
+  } catch (e) {}
+}
+
+// The TV client batches latency/streamz events into log_event. Forwarding them
+// keeps the account's server-side picture complete (history, resume points)
+// without ever blocking the player: the body is read, acknowledged with 204,
+// then replayed upstream in the background with a short timeout.
+function relayTelemetry(req, res, url) {
+  const chunks = [];
+  let size = 0;
+  let dropped = false;
+  let answered = false;
+  const reply = () => {
+    if (answered) return;
+    answered = true;
+    try { res.writeHead(204); res.end(); } catch (e) {}
+  };
+  req.on('data', (chunk) => {
+    if (dropped) return;
+    size += chunk.length;
+    if (size > 1024 * 1024) { dropped = true; chunks.length = 0; return; }
+    chunks.push(chunk);
+  });
+  req.on('end', () => {
+    reply();
+    if (dropped) return;
+    const body = Buffer.concat(chunks);
+    let target;
+    try {
+      target = new URL(url.pathname + url.search, UPSTREAM.origin);
+    } catch (e) { return; }
+    const headers = { ...req.headers };
+    for (const key of ['host', 'connection', 'proxy-connection', 'te', 'trailer',
+      'transfer-encoding', 'expect']) {
+      delete headers[key];
+    }
+    headers.host = target.host;
+    headers['accept-encoding'] = 'identity';
+    headers['content-length'] = body.length;
+    if (headers.cookie) headers.cookie = upstreamCookieHeader(headers.cookie);
+    const requester = target.protocol === 'http:' ? http.request : https.request;
+    const agent = target.protocol === 'http:' ? httpAgent : httpsAgent;
+    const upReq = requester(target, { method: 'POST', headers, agent }, (upRes) => {
+      upRes.resume();
+    });
+    upReq.setTimeout(10_000, () => upReq.destroy());
+    upReq.on('error', () => {});
+    upReq.end(body);
+  });
+  req.on('error', reply);
+  req.on('aborted', reply);
+}
+
 // A browser enforces CORS; the web player's media hosts do not allow this LAN
 // origin. The client shim rewrites UMP/media requests to /__tt/gv/, and this
 // server relays only the hosts the player needs.
@@ -1034,14 +1134,19 @@ function handle(req, res) {
   // requests are relayed, so keep it as the primary Home-tile target. The
   // desktop web UI remains at /.
   if (url.pathname === '/__tt/health') return health(res);
-  // YouTube TV sends a lot of telemetry and casting traffic. It is not needed
-  // for playback, and some of these calls hang when the client fingerprint is
-  // not Cobalt. Drop them fast instead of waiting for the upstream timeout.
-  if (req.method === 'POST' &&
-      /\/youtubei\/v1\/(?:(?:att\/)?log_event|mdx\/handoff)$/.test(url.pathname)) {
+  // Casting handoff is useless here (this is not a cast receiver) and hangs
+  // when the client fingerprint is not Cobalt. Drop it fast.
+  if (req.method === 'POST' && /\/youtubei\/v1\/mdx\/handoff$/.test(url.pathname)) {
     req.resume();
     res.writeHead(204);
     return res.end();
+  }
+  // Playback/latency telemetry is relayed in the background and acknowledged
+  // immediately: it is harmless to forward, an account may use it alongside the
+  // stats pings, and a slow upstream must never stall the player.
+  if (req.method === 'POST' &&
+      /\/youtubei\/v1\/(?:att\/)?log_event$/.test(url.pathname)) {
+    return relayTelemetry(req, res, url);
   }
   if (url.pathname === '/__tt/inject.js') return serveInject(req, res);
   if (url.pathname === '/__tt/manifest.webmanifest') return serveManifest(res);
@@ -1054,6 +1159,12 @@ function handle(req, res) {
     return tvLog(req, res);
   }
   if (url.pathname.startsWith('/__tt/')) return json(res, 404, { error: 'not found' });
+
+  // YouTube's watch-history beacons. Logged, not altered: the proxy must not
+  // break the only path that tells a signed-in account what was watched.
+  if (req.method === 'POST' && /^\/api\/stats\//.test(url.pathname)) {
+    statsProbe(req, url);
+  }
 
   try {
     proxy(req, res, url);

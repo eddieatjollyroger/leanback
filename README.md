@@ -53,12 +53,18 @@ intermittent "Something went wrong" and endless reconnects.
   (settings, description, channel, comments) close first, then the player HUD
   dismisses, then the next press leaves the video. Related-video tiles and the
   rest of the watch page are one level in: Back returns to the player instead of
-  leaving. The shell treats back as "show/hide the HUD" and never leaves, so the
-  shim catches the TV back key on the watch route and replays the shell's own
-  back action one layer at a time. A reload of `/tv#/` is used only if that fails
-  to dismiss a layer or leave the watch view (some TV browsers keep the old
-  watch document painted after a history change), never on a normal
-  layer-dismiss press. Back elsewhere is untouched.
+  leaving. Outside the player, Back closes an open dialog/menu and then goes to
+  the previous browse screen (channel page, channel sub-page, search results).
+  The shell treats back as "show/hide the HUD" and never leaves, so the shim
+  catches the TV back key on the watch route and replays the shell's own back
+  action one layer at a time. The same translation is needed on browse routes:
+  VIDAA sends `461`/`GoBack`, while the shell only listens for Escape, so a
+  channel page would otherwise trap the viewer. There the shim replays the
+  shell's back action first (it knows about panels and tab levels) and pops one
+  hash route if the screen did not move. A reload is used only if a layer
+  refuses to dismiss, the watch view stays painted after leaving, or a browse
+  page has no back target at all (then it falls back to home). Back elsewhere is
+  untouched.
 - `/tv#/watch?v=…` reaches the player: `player rewrite … status=OK`,
   the adaptive list (up to 2160p when the browser reports VP9/AV1), `tv playing`,
   and `ump POST 200 application/vnd.yt-ump` responses.
@@ -206,15 +212,47 @@ Events to look for:
 - `tv tvback-hud` — back dismissed the player HUD only (the next press exits)
 - `tv tvback-inner` — back moved focus from the related-video shelves or the
   watch-page chrome back to the player (the next press exits)
+- `tv tvback-page` — back outside the player: the shim replays the shell's back
+  action, then pops one hash route if the screen did not move (channel page,
+  browse page, search results); includes the hash it was pressed on
+- `tv tvback-page-menu` — back closed a dialog/menu on a browse page first
 - `tv tvkey` — a non-arrow, non-back key was seen once (diagnostic)
 - `tv tvpop` / `tv tvstale` — a history change, and a watch view that stayed on
-  screen after the URL changed (the shim then reloads the app at `#/`)
+  screen after the URL changed (the shim then reloads the route it landed on)
+- `tv acct` — the session the shell sees: `login` (true/false) and `session`
+  index. `login:false` means YouTube has no account, so history, resume points
+  and "Continue watching" cannot be written by anyone
+- `stats` — a watch-history beacon was forwarded. `auth=yes` means the request
+  carried an account cookie, `auth=no` means it was anonymous; also prints
+  `docid`, `cpn`, `st` and `et` (seconds watched)
 
 Health:
 
 ```text
 http://192.168.1.69:8500/__tt/health
 ```
+
+## History and resume points
+
+Watch history and "Continue watching" are account features: the player records
+them with `/api/stats/playback` and `/api/stats/watchtime` beacons, which this
+proxy forwards untouched apart from restoring the canonical
+`https://www.youtube.com/tv...` URL in their `euri`/`referrer` fields. Nothing is
+stored on the proxy or on the TV itself, so there is no local list to lose.
+
+If history does not update:
+
+1. `docker logs leanback-proxy | grep ' tv acct '` — `login:true` is required.
+   With `login:false` the TV app is signed out (common on a plain-HTTP origin);
+   history and resume cannot be written until it has a session, so use the TV
+   code sign-in or the HTTPS origin described below.
+2. `docker logs leanback-proxy | grep ' stats '` — watch a video for a minute
+   and confirm `auth=yes` and `et` growing. `auth=no` means the beacons are
+   anonymous even though the shell shows an account.
+3. Check the account itself: YouTube → Settings → History must not be paused,
+   and the videos must still be available in the region.
+4. The TV shell caches its shelves, so a new entry can take a reload of `/tv`
+   (or another device) to appear in the History row.
 
 ## HTTPS (needed for sign-in and DRM)
 
@@ -326,3 +364,7 @@ self-signed certificate will not work.
 8. Press Back with the HUD up, with a settings/description panel open, and with
    focus on a related video: it should dismiss one layer at a time and only
    leave the video from the player itself.
+9. Open a channel page, move into a channel sub-page (Videos, Playlists, a
+   shelf), then press Back: it should close any dialog first and then return to
+   the channel page. If it instead jumps home, the log shows `tvback-page` for
+   the hash you were on; report that hash.

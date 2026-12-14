@@ -13,7 +13,7 @@
   'use strict';
 
   var TT = window.__TT__ = window.__TT__ || {};
-  TT.version = '0.1.1';
+  TT.version = '0.1.3';
   // Codec policy: 'auto' keeps what this browser reports it can decode,
   // 'force' keeps H.264 only, 'off' leaves the format list untouched.
   var avcFlag = window.__TT_AVC__;
@@ -630,9 +630,11 @@
 
   // --- 5c. TV remote back ------------------------------------------------
   // On the TV the shell treats the remote's back key as "show/hide the player
-  // HUD" and never leaves a playing video. Back must dismiss the video, so
-  // catch the TV back key before the shell does and drive the exit ourselves.
-  // The set of codes/keys comes from what VIDAA (and similar) browsers send.
+  // HUD" and never leaves a playing video. Outside the player it only maps
+  // Escape, while VIDAA sends 461/GoBack, so channel/browse pages never go
+  // back. Catch the TV back key before the shell does, replay the shell's own
+  // back action, and drive the video exit ourselves. The set of codes/keys
+  // comes from what VIDAA (and similar) browsers send.
   var TV_BACK_CODES = { 4: 1, 8: 1, 27: 1, 166: 1, 461: 1, 10009: 1 };
   var TV_BACK_NAMES = /^(?:esc|escape|back|goback|browserback|backspace)$/i;
   var tvBackBusy = 0;
@@ -770,9 +772,56 @@
 
   function tvBack(e) {
     if (TT.mode !== 'tv' || tvBackBusy) return;
-    if (!isWatchRoute() || !isTvBackKey(e)) return;
+    if (!isTvBackKey(e)) return;
     var code = (e.keyCode || e.which) || 0;
     var key = String(e.key || '').slice(0, 16);
+    // Outside the player the shell only sees back as its own key (Escape) and
+    // VIDAA sends 461/GoBack, so a channel page or any browse sub-page traps
+    // the viewer: the unhandled key never reaches the shell's back action.
+    // Replay the shell's own back key. Escape/Backspace are already understood
+    // natively, so leave those alone to avoid handling them twice.
+    if (!isWatchRoute()) {
+      if (code === 8 || code === 27) return;
+      try {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+      } catch (err) {}
+      tvKeySeen[code] = 1;
+      // An overlay opened on top of a browse page (dialog, menu) closes first.
+      if (tvNestedVisible()) {
+        report('tvback-page-menu', { code: code, key: key, href: location.hash });
+        tvBackBusy = 1;
+        replayBack();
+        setTimeout(function () { tvBackBusy = 0; }, 900);
+        return;
+      }
+      report('tvback-page', { code: code, key: key, href: location.hash });
+      tvBackBusy = 1;
+      var before = location.href;
+      // Let the shell's own back action try first: it knows about in-app panels
+      // and tab levels. It is a no-op on plain browse screens in the web build
+      // (the TV key is Escape there, which the app does not route), so if the
+      // route did not move, pop the hash-entry stack instead.
+      replayBack();
+      setTimeout(function () {
+        if (location.href !== before) {
+          tvBackBusy = 0;
+          return;
+        }
+        try { history.back(); } catch (e2) {}
+        setTimeout(function () {
+          tvBackBusy = 0;
+          // A view that has no own back target (channel root reached by a deep
+          // link) would otherwise stay stuck. Falling back to home is better
+          // than trapping the viewer outside the player.
+          if (location.href === before && location.hash !== '#/') {
+            try { location.hash = '#/'; } catch (e3) {}
+          }
+        }, 900);
+      }, 700);
+      return;
+    }
     // A menu/panel opened from the player, or the HUD itself, is the top layer.
     // Back dismisses that layer only; the next press then leaves the video.
     var layer = tvLayerNow();
@@ -853,9 +902,10 @@
       setTimeout(function () {
         if (isWatchRoute() || !watchVisible()) return;
         report('tvstale', { href: String(location.href).slice(0, 140) });
-        try { location.hash = '#/'; } catch (e) {}
+        // Reload the route the back navigation landed on; forcing home would
+        // throw away the screen the viewer returned to (channel, results...).
         try { location.reload(); } catch (e) {}
-      }, 2200);
+      }, 2500);
     });
   }
 
@@ -1023,6 +1073,7 @@
   } catch (e) {}
 
   var boot = {
+    v: TT.version,
     mode: TT.mode,
     avc: TT.avcMode,
     ua: TT.ua ? 'spoof' : 'native',
@@ -1033,4 +1084,22 @@
     if (Object.prototype.hasOwnProperty.call(caps, cap)) boot[cap] = caps[cap];
   }
   report('boot', boot);
+
+  // History and resume points are account features. `ytcfg` is created by the
+  // shell's own bundle, after this shim, so report the session once it exists.
+  // A "history is not updating" report can then be read as "signed out" rather
+  // than a proxy bug: watch-time beacons are forwarded either way.
+  var acctTries = 0;
+  (function reportAccount() {
+    try {
+      if (window.ytcfg && typeof window.ytcfg.get === 'function') {
+        report('acct', {
+          login: !!window.ytcfg.get('LOGGED_IN'),
+          session: window.ytcfg.get('SESSION_INDEX')
+        });
+        return;
+      }
+    } catch (e) {}
+    if (++acctTries < 10) setTimeout(reportAccount, 1500);
+  })();
 })();
