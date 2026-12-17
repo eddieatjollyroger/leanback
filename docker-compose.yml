@@ -13,11 +13,16 @@ services:
       # - UPSTREAM_UA=Mozilla/5.0 ... Cobalt  # override the upstream user agent
       # - SPOOF_UA=0                          # keep the TV's native UA in the page
       # - REWRITE_SECURE_COOKIES=0            # drop __Secure- cookies instead of renaming
-      # - PUBLIC_ORIGIN=https://yt.example    # behind an existing HTTPS reverse proxy
-      # - TLS_KEY=/certs/privkey.pem          # optional: serve HTTPS directly
-      # - TLS_CERT=/certs/fullchain.pem
+      # --- HTTPS (recommended): reuse the existing Moonlight/certbot cert ---
+      # Same hostname as Moonlight, different port. Required for a real
+      # signed-in session (watch history / resume). After enabling, open
+      # https://moonlight.joaopacheco.me:8500/tv and sign in there.
+      # - PUBLIC_ORIGIN=https://moonlight.joaopacheco.me:8500
+      # - TLS_KEY=/certs/key.pem
+      # - TLS_CERT=/certs/cert.pem
     # volumes:
-    #   - /mnt/ssd1/leanback-proxy/certs:/certs:ro   # only for direct HTTPS
+    #   # Reuse certbot-issued certs (same as moonlight-web). read-only.
+    #   - /mnt/ssd1/moonlight-web/certs:/certs:ro
     deploy:
       resources:
         limits:

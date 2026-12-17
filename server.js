@@ -1216,8 +1216,12 @@ function handle(req, res) {
       verdict = 'Signed in but no watch-time beacon has arrived yet. Play a ' +
         'video for at least 10 seconds, then reload this page.';
     } else if (a && s.length && s[0].auth !== 'yes') {
-      verdict = 'Signed in, but the watch-time beacons carry no account ' +
-        'cookie. Check the cookie rewrite / HTTPS origin.';
+      verdict = 'No Google account session cookie was seen on watch-time beacons ' +
+        '(missing SID/APISID/__Secure-*PSID or TT_Secure-* rewrites). The ' +
+        'profile/recommendations can still appear from local client state, but ' +
+        'history and resume need a real signed-in session. On plain HTTP this ' +
+        'usually means the sign-in did not stick; use HTTPS (PUBLIC_ORIGIN/cert) ' +
+        'and sign in again on /tv.';
     } else if (a) {
       verdict = 'Signed in and the beacons carry an account cookie. If ' +
         'history is still empty, check the account history setting and reload ' +

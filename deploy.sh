@@ -36,10 +36,13 @@ i=0
 while [ "$i" -lt 20 ]; do
   i=$((i + 1))
   sleep 3
-  if out=$(curl -fsS --max-time 5 "http://$HOST:$PORT/__tt/health" 2>/dev/null); then
+  # Try HTTPS first (-k: the cert is for the domain, not this LAN IP), then HTTP.
+  if out=$(curl -fsSk --max-time 5 "https://$HOST:$PORT/__tt/health" 2>/dev/null) || \
+     out=$(curl -fsS  --max-time 5 "http://$HOST:$PORT/__tt/health" 2>/dev/null); then
     echo "$out"
     echo "==> deployed"
-    echo "    TV: http://$HOST:$PORT/tv"
+    echo "    TV (HTTP):  http://$HOST:$PORT/tv"
+    echo "    TV (HTTPS): https://<your-cert-domain>:$PORT/tv  (use this one for sign-in/history)"
     exit 0
   fi
 done
