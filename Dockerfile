@@ -7,6 +7,8 @@ WORKDIR /app
 # The server has no npm dependencies, so there is no install step.
 COPY package.json ./
 COPY server.js ./
+COPY auth.js ./
+COPY watch-sync.js ./
 COPY public ./public
 
 ENV NODE_ENV=production \

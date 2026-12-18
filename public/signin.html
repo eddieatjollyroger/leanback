@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>YouTube account sync - Leanback Proxy</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;background:#111;color:#eee;margin:0;padding:24px;line-height:1.4}
+  .box{max-width:720px;margin:0 auto}
+  h1{font-size:22px;margin:0 0 8px}
+  p{color:#bbb}
+  .card{background:#1c1c1c;border:1px solid #333;border-radius:12px;padding:18px;margin:16px 0}
+  .code{font-size:36px;letter-spacing:4px;font-weight:700;color:#fff;margin:10px 0}
+  a.btn,button{display:inline-block;background:#3ea6ff;color:#041018;border:0;border-radius:8px;padding:12px 16px;font:inherit;font-weight:700;cursor:pointer;text-decoration:none}
+  button.secondary{background:#333;color:#eee}
+  .muted{color:#aaa;font-size:14px}
+  .ok{color:#7ee081}
+  .err{color:#ff8a8a}
+  pre{white-space:pre-wrap;word-break:break-word;background:#0b0b0b;padding:12px;border-radius:8px;color:#ccc}
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>YouTube account sync</h1>
+  <p>This signs the <b>proxy</b> (on the Pi) into your YouTube account using a TV code. It lets the proxy record watch history/progress to your account, even when the TV Leanback page can't hold a Google login session. The token is stored only on the Pi (<code>data/auth.json</code>).</p>
+
+  <div class="card" id="status">Loading...</div>
+  <div class="card">
+    <button id="start">Sign in / get code</button>
+    <button id="signout" class="secondary">Sign out</button>
+    <p class="muted" id="msg"></p>
+  </div>
+  <div class="card">
+    <div class="muted">Diagnostics</div>
+    <pre id="diag">...</pre>
+  </div>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+let timer = null;
+async function api(p, opts) {
+  const r = await fetch(p, Object.assign({cache:'no-store'}, opts||{}));
+  return r.json();
+}
+function render(s) {
+  const st = s.pending || {status:'idle'};
+  let html = '';
+  if (s.signedIn) {
+    html += '<p class="ok"><b>Signed in on the Pi.</b> Watch history/progress beacons will be mirrored to this account.</p>';
+  } else {
+    html += '<p class="err"><b>Not signed in.</b> History/progress will not be saved to your account.</p>';
+  }
+  if (st.status === 'waiting' || st.status === 'pending') {
+    html += '<p>Open <a class="btn" href="' + st.verification_url + '" target="_blank" rel="noopener"> ' + st.verification_url + ' </a></p>';
+    html += '<p>Enter this code:</p><div class="code">' + (st.user_code || '') + '</div>';
+    html += '<p class="muted">Waiting for approval… expires in ' + (st.expires_in||0) + 's. Keep this page open.</p>';
+  } else if (st.status === 'error') {
+    html += '<p class="err">Error: ' + (st.error||'') + ' ' + (st.description||'') + '</p>';
+  } else if (st.status === 'expired') {
+    html += '<p class="err">Code expired. Click “Sign in / get code”.</p>';
+  }
+  if (s.sync) {
+    html += '<p class="muted">Sync: ok=' + (s.sync.ok||0) + ' err=' + (s.sync.err||0) +
+      (s.sync.lastDoc ? ' last video=' + s.sync.lastDoc : '') +
+      (s.sync.lastOk ? ' last ok=' + s.sync.lastOk : '') +
+      (s.sync.lastErr ? ' last err=' + s.sync.lastErr : '') + '</p>';
+  }
+  $('status').innerHTML = html;
+  $('diag').textContent = JSON.stringify(s, null, 2);
+}
+async function refresh() {
+  try { render(await api('/__tt/api/signin/status')); } catch(e) { $('msg').textContent = String(e); }
+}
+async function poll() {
+  try {
+    const s = await api('/__tt/api/signin/poll', {method:'POST'});
+    render(s);
+    if (s.pending && (s.pending.status === 'pending' || s.pending.status === 'waiting')) {
+      clearTimeout(timer); timer = setTimeout(poll, ((s.pending.interval||5) * 1000));
+    } else if (s.signedIn) {
+      $('msg').textContent = 'Signed in. You can go back to the TV.';
+    }
+  } catch(e) { $('msg').textContent = String(e); }
+}
+$('start').onclick = async () => {
+  $('msg').textContent = 'Requesting code...';
+  try {
+    const s = await api('/__tt/api/signin/start', {method:'POST'});
+    render(s);
+    $('msg').textContent = 'Enter the code on the Google page, then wait here.';
+    clearTimeout(timer); timer = setTimeout(poll, ((s.pending && s.pending.interval)||5) * 1000);
+  } catch(e) { $('msg').textContent = String(e); }
+};
+$('signout').onclick = async () => {
+  if (!confirm('Sign out the proxy account sync?')) return;
+  render(await api('/__tt/api/signin/signout', {method:'POST'}));
+};
+refresh();
+</script>
+</body>
+</html>

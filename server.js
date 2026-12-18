@@ -15,6 +15,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import * as auth from './auth.js';
+import { mirrorStatsBeacon, syncStatus } from './watch-sync.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8500);
@@ -466,7 +468,7 @@ function canonicalStatsUrl(value) {
 const statsSeen = new Map();
 // Small in-memory summary so the whole diagnosis can be read from a browser at
 // /__tt/diag instead of digging through the container log.
-const diagState = { boot: null, acct: null, stats: [], auth: null };
+const diagState = { boot: null, acct: null, stats: [], auth: null, setAuthCookies: [] };
 function statsProbe(req, url) {
   try {
     const q = url.searchParams;
@@ -1059,6 +1061,15 @@ function serveTileInstall(res) {
   });
 }
 
+const SIGNIN_FILE = path.join(__dirname, 'public', 'signin.html');
+function serveSignin(res) {
+  fs.readFile(SIGNIN_FILE, (err, buf) => {
+    if (err) return text(res, 500, 'signin page missing\n');
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-length': buf.length });
+    res.end(buf);
+  });
+}
+
 function readJsonBody(req, limit, cb) {
   const chunks = [];
   let size = 0;
@@ -1205,23 +1216,53 @@ function handle(req, res) {
     if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
     return tvLog(req, res);
   }
+
+  // --- account sync (TV device-code OAuth, TubeTV-style) ------------------
+  // Signs the proxy itself into YouTube so it can mirror watch history/progress
+  // beacons with a Bearer token. Needed because the TV Leanback web UI cannot
+  // hold a Google account session cookie on this device/origin.
+  if (url.pathname === '/__tt/signin') return serveSignin(res);
+  if (url.pathname === '/__tt/api/signin/status') {
+    return json(res, 200, syncStatus());
+  }
+  if (url.pathname === '/__tt/api/signin/start') {
+    if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
+    return auth.startLogin({ force: url.searchParams.get('force') === '1' })
+      .then((p) => json(res, 200, { ...syncStatus(), pending: { status: 'waiting', ...p } }))
+      .catch((e) => json(res, 200, { error: String(e.message || e), ...syncStatus() }));
+  }
+  if (url.pathname === '/__tt/api/signin/poll') {
+    if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
+    return auth.pollLogin()
+      .then((r) => json(res, 200, { ...syncStatus(), poll: r }))
+      .catch((e) => json(res, 200, { error: String(e.message || e), ...syncStatus() }));
+  }
+  if (url.pathname === '/__tt/api/signin/signout') {
+    if (req.method !== 'POST') return json(res, 405, { error: 'POST only' });
+    auth.signOut();
+    return json(res, 200, syncStatus());
+  }
+
   if (url.pathname === '/__tt/diag') {
     const a = diagState.acct;
     const s = diagState.stats;
+    const ss = syncStatus();
     let verdict = 'No report from the TV yet: open /tv on the TV first.';
     if (a && a.login === false) {
-      verdict = 'The TV shell is signed out. YouTube cannot write history or ' +
-        'resume points for a signed-out client; sign in (TV code or HTTPS).';
+      verdict = 'The TV shell is signed out (no browser account session). ' +
+        'History/resume cannot be written by browser cookies in this setup. ' +
+        (ss.signedIn
+          ? 'Proxy account sync IS signed in, so watch beacons are being mirrored to your account via the Pi.'
+          : 'Fix: sign the proxy into your account at /__tt/signin (TV code) so the Pi can mirror watch history for you.');
     } else if (a && !s.length) {
       verdict = 'Signed in but no watch-time beacon has arrived yet. Play a ' +
         'video for at least 10 seconds, then reload this page.';
     } else if (a && s.length && s[0].auth !== 'yes') {
       verdict = 'No Google account session cookie was seen on watch-time beacons ' +
-        '(missing SID/APISID/__Secure-*PSID or TT_Secure-* rewrites). The ' +
-        'profile/recommendations can still appear from local client state, but ' +
-        'history and resume need a real signed-in session. On plain HTTP this ' +
-        'usually means the sign-in did not stick; use HTTPS (PUBLIC_ORIGIN/cert) ' +
-        'and sign in again on /tv.';
+        '(missing SID/APISID/__Secure-*PSID or TT_Secure-* rewrites). ' +
+        (ss.signedIn
+          ? 'Proxy account sync IS signed in, so beacons are mirrored by the Pi (check sync.lastOk).'
+          : 'Sign the proxy into your account at /__tt/signin so the Pi can mirror history.');
     } else if (a) {
       verdict = 'Signed in and the beacons carry an account cookie. If ' +
         'history is still empty, check the account history setting and reload ' +
@@ -1232,6 +1273,7 @@ function handle(req, res) {
       boot: diagState.boot,
       acct: a,
       auth: diagState.auth,
+      sync: ss,
       stats: s,
       verdict: verdict,
     });
@@ -1240,8 +1282,14 @@ function handle(req, res) {
 
   // YouTube's watch-history beacons. Logged, not altered: the proxy must not
   // break the only path that tells a signed-in account what was watched.
+  // If the proxy itself is signed in (TubeTV-style device-code OAuth at
+  // /__tt/signin), also mirror the beacon with a Bearer token so YouTube
+  // records history/progress for the account even though the TV browser can't
+  // hold a Google session cookie.
   if (req.method === 'POST' && /^\/api\/stats\//.test(url.pathname)) {
     statsProbe(req, url);
+    // fire-and-forget; never delay or break playback
+    mirrorStatsBeacon(url).catch(() => {});
   }
 
   try {

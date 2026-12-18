@@ -20,9 +20,11 @@ services:
       # - PUBLIC_ORIGIN=https://moonlight.joaopacheco.me:8500
       # - TLS_KEY=/certs/key.pem
       # - TLS_CERT=/certs/cert.pem
-    # volumes:
-    #   # Reuse certbot-issued certs (same as moonlight-web). read-only.
-    #   - /mnt/ssd1/moonlight-web/certs:/certs:ro
+    volumes:
+      # Reuse certbot-issued certs (same as moonlight-web). read-only.
+      - /mnt/ssd1/moonlight-web/certs:/certs:ro
+      # Persists the YouTube account-sync token (from /__tt/signin). Small.
+      - /mnt/ssd1/leanback-proxy/data:/app/data
     deploy:
       resources:
         limits:

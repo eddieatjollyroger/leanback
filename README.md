@@ -240,27 +240,26 @@ proxy forwards untouched apart from restoring the canonical
 `https://www.youtube.com/tv...` URL in their `euri`/`referrer` fields. Nothing is
 stored on the proxy or on the TV itself, so there is no local list to lose.
 
-If history does not update:
+**Important (VIDAA / this setup):** the Leanback web page cannot keep a real
+Google account web session on this TV (no `SID/__Secure-*PSID` cookies), so its
+beacons go out anonymous and YouTube will not record history from them. TubeTV
+solved this by signing in with a TV device code and sending the stats with a
+Bearer token — this proxy now does the same.
 
-1. Open `http://192.168.1.69:8500/__tt/diag` after playing a video for a
-   minute. It reports the shell's login state (`acct.login`), the last watch-time
-   beacons (`auth`, `docid`, `st`/`et`), and a plain-language verdict.
-2. Sign in **inside this proxy's `/tv` app**, not in the TV's native YouTube
-   app: they are different clients with different sessions. The proxy's sign-in
-   screen shows a short activation code; open `yt.be/activate` on a phone or PC
-   already signed into the account, enter the code, then reload `/tv`.
-3. `docker logs leanback-proxy | grep ' tv acct '` — `login:true` is required.
-   With `login:false` the TV app is signed out; history and resume cannot be
-   written until it has a session. If the activation does not stick, it is the
-   plain-HTTP origin dropping Google's `__Secure-` cookies — use the TV code
-   flow again or the HTTPS origin described below.
-4. `docker logs leanback-proxy | grep ' stats '` — watch a video for a minute
-   and confirm `auth=yes` and `et` growing. `auth=no` means the beacons are
-   anonymous even though the shell shows an account.
-5. Check the account itself: YouTube → Settings → History must not be paused,
-   and the videos must still be available in the region.
-6. The TV shell caches its shelves, so a new entry can take a reload of `/tv`
-   (or another device) to appear in the History row.
+To enable history/progress sync:
+
+1. Open `https://moonlight.joaopacheco.me:8500/__tt/signin` on a phone/PC.
+2. Click **Sign in / get code**, open `google.com/device`, enter the code, approve.
+3. Confirm `/__tt/diag` shows `sync.signedIn: true`.
+4. Play a video on the TV for ~30–60s; `/__tt/diag` should show `sync.sync.lastOk`
+   and the container log should show `sync /api/stats/watchtime ... status=200/204`.
+
+This stores only a refresh token on the Pi at `/mnt/ssd1/leanback-proxy/data/auth.json`
+(mounted into the container). Sign out at `/__tt/signin` to remove it.
+
+If history still does not update: check YouTube → Settings → History is not paused,
+and reload `/tv` (the History shelf is cached). Use `/__tt/diag` for the full picture
+(`acct` = browser session, `sync` = Pi token, `stats` = beacons seen).
 
 ## HTTPS (needed for sign-in and DRM)
 

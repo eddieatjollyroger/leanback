@@ -24,6 +24,7 @@ rsync -av --delete \
   --exclude '.DS_Store' \
   --exclude '.env' \
   --exclude 'certs/' \
+  --exclude 'data/' \
   --exclude '*.log' \
   --exclude '*.pid' \
   "$SRC/" "$TARGET:$DEST/"

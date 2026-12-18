@@ -639,6 +639,7 @@
   var TV_BACK_NAMES = /^(?:esc|escape|back|goback|browserback|backspace)$/i;
   var tvBackBusy = 0;
   var tvForceExit = 0;
+  var tvStuckCount = 0;
   var tvKeySeen = {};
 
   // Which dismissible layer is on top right now: a menu opened from the HUD
@@ -717,11 +718,15 @@
   // Menus that open from the player HUD (settings, description, channel,
   // comments) are their own layer: back must close them, not the video.
   function tvNestedVisible() {
-    var sel = '[role="dialog"],[role="menu"],[role="menuitem"],' +
+    var sel = '[role="dialog"],[role="menu"],[role="menuitem"],[aria-modal="true"],' +
       'ytlr-menu-item,ytlr-sidesheet-item,' +
       'ytlr-overlay-panel-header-renderer,' +
+      'ytlr-overlay-panel-renderer,' +
+      'ytlr-overlay-section-renderer,' +
       'ytlr-structured-description-content-renderer,' +
-      'ytlr-overlay-section-renderer';
+      'ytlr-surface-dialog-renderer,ytlr-select-dialog-renderer,' +
+      'ytlr-action-sheet-dialog-renderer,ytlr-playback-settings-overlay-renderer,' +
+      'ytlr-dropdown-renderer,ytlr-settings-list-renderer';
     try {
       var els = document.querySelectorAll(sel);
       for (var i = 0; i < els.length; i++) {
@@ -761,6 +766,12 @@
     replayBack();
     setTimeout(function () {
       if (!isWatchRoute() && !watchVisible()) return;
+      // A missed overlay (e.g. resolution/settings) can consume the back
+      // press while leaving us on the watch route. If an overlay is visible
+      // now, or focus moved into watch-page chrome (not the player), treat it
+      // as a handled dismiss and do not exit the video.
+      if (tvNestedVisible()) { tvForceExit = 0; return; }
+      if (!tvForceExit && tvInnerFocus()) { tvForceExit = 0; return; }
       try { location.hash = '#/'; } catch (e) {}
       try {
         location.reload();
@@ -896,16 +907,22 @@
     window.addEventListener('keydown', tvKeyProbe, true);
     // A platform that turns back into history navigation lands here instead.
     // Some TV browsers change the URL but leave the old watch view painted;
-    // if that happens, make the exit real.
+    // if that happens, make the exit real. Wait for the shell to settle:
+    // closing a settings/resolution overlay can leave the watch DOM visible
+    // briefly, and a normal dismiss must not trigger a reload.
     window.addEventListener('popstate', function () {
       report('tvpop', { href: String(location.href).slice(0, 140) });
-      setTimeout(function () {
-        if (isWatchRoute() || !watchVisible()) return;
-        report('tvstale', { href: String(location.href).slice(0, 140) });
-        // Reload the route the back navigation landed on; forcing home would
-        // throw away the screen the viewer returned to (channel, results...).
-        try { location.reload(); } catch (e) {}
-      }, 2500);
+      var tries = 0;
+      (function checkStale() {
+        setTimeout(function () {
+          if (isWatchRoute() || !watchVisible()) return;
+          if (++tries < 4) { checkStale(); return; }
+          report('tvstale', { href: String(location.href).slice(0, 140) });
+          // Reload the route the back navigation landed on; forcing home would
+          // throw away the screen the viewer returned to (channel, results...).
+          try { location.reload(); } catch (e) {}
+        }, 2000);
+      })();
     });
   }
 
